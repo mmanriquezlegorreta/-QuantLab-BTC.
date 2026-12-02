@@ -70,6 +70,28 @@ def _timestamp(value: str | None) -> str:
     return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _parse_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _interval_seconds(interval: str) -> int | None:
+    """Convierte solo formatos temporales explícitos usados por las velas."""
+    for prefix, unit in (("Min", 60), ("Hour", 3600), ("Day", 86400)):
+        if interval.startswith(prefix):
+            amount = interval[len(prefix):]
+            if amount.isdigit() and int(amount) > 0:
+                return int(amount) * unit
+    return None
+
+
 def _finite_number(value: Any, name: str, *, minimum: float | None = None,
                    allow_zero: bool = True, maximum: float | None = None) -> float:
     if isinstance(value, bool):
@@ -138,6 +160,11 @@ class Database:
             position_columns = {row["name"] for row in conn.execute("PRAGMA table_info(positions)")}
             if "account_id" not in position_columns:
                 conn.execute("ALTER TABLE positions ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default'")
+            for name, declaration in (("entry_price", "REAL"), ("stop_loss", "REAL"),
+                                      ("take_profit", "REAL"), ("risk_amount", "REAL"),
+                                      ("protection_json", "TEXT"), ("last_exit_reason", "TEXT")):
+                if name not in position_columns:
+                    conn.execute(f"ALTER TABLE positions ADD COLUMN {name} {declaration}")
             decision_columns = {row["name"] for row in conn.execute("PRAGMA table_info(risk_decisions)")}
             if "account_id" not in decision_columns:
                 conn.execute("ALTER TABLE risk_decisions ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default'")
@@ -741,6 +768,207 @@ class Database:
         finally:
             conn.close()
 
+    def list_signals_page(self, *, limit: int = 25, offset: int = 0,
+                          symbol: str | None = None, signal: str | None = None,
+                          date_from: str | None = None, date_to: str | None = None,
+                          strategy: str | None = None, price: str | None = None,
+                          status: str | None = None,
+                          reason: str | None = None, search: str | None = None,
+                          sort_by: str = "timestamp", sort_dir: str = "desc",
+                          account_id: str = "default") -> tuple[list[dict[str, Any]], int]:
+        """Devuelve una página acotada de señales con filtros aplicados en SQLite."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit not in {10, 25, 50, 100}:
+            raise ValidationError("limit debe ser 10, 25, 50 o 100")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValidationError("offset debe ser un entero no negativo")
+        if sort_by not in {"id", "symbol", "signal", "strategy", "price", "reason", "status", "timestamp"}:
+            raise ValidationError("sort_by no es válido")
+        if sort_dir.lower() not in {"asc", "desc"}:
+            raise ValidationError("sort_dir debe ser asc o desc")
+        if status and status.upper() not in {"AUTHORIZED", "REJECTED", "PENDING"}:
+            raise ValidationError("status debe ser AUTHORIZED, REJECTED o PENDING")
+
+        clauses: list[str] = []
+        params: list[Any] = [account_id]
+
+        def add_like(expression: str, value: str | None) -> None:
+            if value and value.strip():
+                clauses.append(f"{expression} LIKE ? COLLATE NOCASE")
+                params.append(f"%{value.strip()[:100]}%")
+
+        add_like("s.symbol", symbol)
+        if signal and signal.upper() in {"BUY", "SELL", "HOLD"}:
+            clauses.append("s.signal=?")
+            params.append(signal.upper())
+        if signal and signal.upper() not in {"BUY", "SELL", "HOLD"}:
+            raise ValidationError("signal debe ser BUY, SELL o HOLD")
+        for value, operator in ((date_from, ">="), (date_to, "<=")):
+            if value:
+                try:
+                    datetime.strptime(value, "%Y-%m-%d")
+                except ValueError as exc:
+                    raise ValidationError("fecha debe usar formato YYYY-MM-DD") from exc
+                clauses.append(f"substr(s.timestamp,1,10) {operator} ?")
+                params.append(value)
+        add_like("s.model", strategy)
+        add_like("CAST(json_extract(s.details_json, '$.price') AS TEXT)", price)
+        add_like("json_extract(s.details_json, '$.reason')", reason)
+        add_like("s.symbol || ' ' || s.signal || ' ' || COALESCE(s.model,'') || ' ' || s.details_json", search)
+        if status:
+            normalized_status = status.upper()
+            if normalized_status == "PENDING":
+                clauses.append("rd.decision IS NULL")
+            else:
+                clauses.append("rd.decision=?")
+                params.append(normalized_status)
+
+        where_sql = " WHERE " + " AND ".join(clauses) if clauses else ""
+        order_columns = {
+            "id": "s.id", "symbol": "s.symbol", "signal": "s.signal",
+            "strategy": "s.model", "price": "json_extract(s.details_json, '$.price')",
+            "reason": "json_extract(s.details_json, '$.reason')",
+            "status": "rd.decision", "timestamp": "s.timestamp",
+        }
+        conn = self.connect()
+        try:
+            join_sql = " LEFT JOIN risk_decisions rd ON rd.signal_id=s.id AND rd.account_id=?"
+            total = int(conn.execute(
+                "SELECT COUNT(*) FROM signals s" + join_sql + where_sql, params
+            ).fetchone()[0])
+            rows = conn.execute(
+                "SELECT s.*, rd.decision AS risk_decision, rd.reason AS risk_reason "
+                "FROM signals s" + join_sql + where_sql
+                + f" ORDER BY {order_columns[sort_by]} {sort_dir.upper()}, s.id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                try:
+                    item["details"] = json.loads(item.pop("details_json"))
+                except (json.JSONDecodeError, TypeError):
+                    item["details"] = {}
+                item["risk_decision"] = ({"decision": item["risk_decision"],
+                                          "reason": item["risk_reason"]}
+                                         if item["risk_decision"] else None)
+                item.pop("risk_reason", None)
+                result.append(item)
+            return result, total
+        finally:
+            conn.close()
+
+    def list_latest_signal_indicators(self, *, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Lee los indicadores ya persistidos en la última señal por símbolo."""
+        conn = self.connect()
+        try:
+            params: tuple[Any, ...] = ()
+            symbol_clause = ""
+            if symbol:
+                symbol_clause = " AND s.symbol=?"
+                params = (_symbol(symbol),)
+            rows = conn.execute(
+                "SELECT s.* FROM signals s JOIN "
+                "(SELECT symbol, MAX(id) AS latest_id FROM signals GROUP BY symbol) latest "
+                "ON latest.latest_id=s.id WHERE 1=1" + symbol_clause + " ORDER BY s.symbol",
+                params,
+            ).fetchall()
+            result = []
+            for row in rows:
+                try:
+                    details = json.loads(row["details_json"])
+                except (json.JSONDecodeError, TypeError):
+                    details = {}
+                indicators = details.get("indicators") if isinstance(details, dict) else None
+                result.append({
+                    "signal_id": int(row["id"]), "symbol": row["symbol"],
+                    "interval": details.get("interval", "Min1"),
+                    "price": details.get("price"), "indicators": indicators if isinstance(indicators, dict) else {},
+                    "candle_timestamp": details.get("candle_timestamp"),
+                    "signal_timestamp": row["timestamp"], "strategy": row["model"],
+                    "signal": row["signal"], "reason": details.get("reason"),
+                })
+            return result
+        finally:
+            conn.close()
+
+    def get_indicator_history(self, symbol: str, *, interval: str | None = None,
+                              limit: int = 500) -> dict[str, Any]:
+        """Devuelve cierres guardados y los indicadores que Signal Engine persistió por vela.
+
+        No calcula ni reconstruye indicadores. Las líneas se unen por el instante de
+        cierre de la vela; si no existe una señal persistida para una vela, los
+        valores de indicador quedan nulos.
+        """
+        symbol = _symbol(symbol)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValidationError("limit debe ser un entero entre 1 y 1000")
+        conn = self.connect()
+        try:
+            interval_rows = conn.execute(
+                "SELECT interval, MAX(timestamp) AS latest FROM candles "
+                "WHERE symbol=? AND closed=1 GROUP BY interval ORDER BY latest DESC",
+                (symbol,),
+            ).fetchall()
+            intervals = [str(row["interval"]) for row in interval_rows]
+            selected_interval = interval or (intervals[0] if intervals else None)
+            if selected_interval is None:
+                return {"symbol": symbol, "interval": None, "available_intervals": [], "candles": []}
+            selected_interval = _required_text(selected_interval, "interval")
+            if selected_interval not in intervals:
+                raise ValidationError("interval no disponible para el símbolo")
+
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM candles WHERE symbol=? AND interval=? AND closed=1 "
+                "ORDER BY timestamp DESC LIMIT ?) ORDER BY timestamp ASC",
+                (symbol, selected_interval, limit),
+            ).fetchall()
+            candle_rows = [dict(row) for row in rows]
+            if not candle_rows:
+                return {"symbol": symbol, "interval": selected_interval,
+                        "available_intervals": intervals, "candles": []}
+
+            seconds = _interval_seconds(selected_interval)
+            persisted_indicators: dict[str, dict[str, Any]] = {}
+            if seconds is not None:
+                first = _parse_timestamp(candle_rows[0]["timestamp"])
+                last = _parse_timestamp(candle_rows[-1]["timestamp"])
+                first_close = (first.timestamp() + seconds) if first else 0
+                last_close = (last.timestamp() + seconds) if last else float("inf")
+                signal_rows = conn.execute(
+                    "SELECT timestamp, details_json FROM signals WHERE symbol=? AND model='technical_v1' "
+                    "ORDER BY id DESC LIMIT ?", (symbol, limit + 100),
+                ).fetchall()
+                for signal_row in signal_rows:
+                    try:
+                        details = json.loads(signal_row["details_json"])
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if not isinstance(details, dict) or details.get("interval") != selected_interval:
+                        continue
+                    stamp = _parse_timestamp(details.get("candle_timestamp") or signal_row["timestamp"])
+                    values = details.get("indicators")
+                    if stamp and first_close <= stamp.timestamp() <= last_close and isinstance(values, dict):
+                        persisted_indicators[stamp.isoformat().replace("+00:00", "Z")] = values
+
+            result = []
+            for row in candle_rows:
+                started = _parse_timestamp(row["timestamp"])
+                close_timestamp = ((started.timestamp() + seconds) if started and seconds else None)
+                close_key = (datetime.fromtimestamp(close_timestamp, timezone.utc)
+                             .isoformat().replace("+00:00", "Z")) if close_timestamp is not None else None
+                result.append({
+                    "timestamp": row["timestamp"], "open": row["open"], "high": row["high"],
+                    "low": row["low"], "close": row["close"], "volume": row["volume"],
+                    "source": row["source"], "closed": bool(row["closed"]),
+                    "candle_close_timestamp": close_key,
+                    "indicators": persisted_indicators.get(close_key, {}) if close_key else {},
+                })
+            return {"symbol": symbol, "interval": selected_interval,
+                    "available_intervals": intervals, "candles": result,
+                    "source": "persisted_closed_candles_and_signal_engine_output"}
+        finally:
+            conn.close()
+
     def list_signals(self, *, limit: int = 500) -> list[dict[str, Any]]:
         """Devuelve señales recientes; decodifica details_json para la API."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5000:
@@ -892,6 +1120,12 @@ class Database:
             timestamp: str | None = None,
             metadata: dict[str, Any] | None = None,
             account_id: str = "default") -> int:
+        """Primitiva de persistencia interna; no es una ruta de ejecución.
+
+        La aplicación debe ejecutar BUY pasando por RiskManager y
+        PaperTradingEngine. No llamar este método desde UI, API o motores de
+        señales; los call sites de producción se cubren con una prueba estática.
+        """
         with self.transaction() as conn:
             return self.buy_in_transaction(
                 conn, symbol, quantity, price, commission_rate,
@@ -906,7 +1140,7 @@ class Database:
                            timestamp: str | None = None,
                            metadata: dict[str, Any] | None = None,
                            account_id: str = "default") -> int:
-        """Registra la compra dentro de la transacción que proporciona el caller."""
+        """Persiste una compra dentro de la transacción autorizada del Paper Engine."""
         symbol = _symbol(symbol)
         quantity = _finite_number(quantity, "quantity", minimum=0, allow_zero=False)
         price = _finite_number(price, "price", minimum=0, allow_zero=False)
@@ -937,6 +1171,26 @@ class Database:
             "SELECT * FROM positions WHERE symbol=? AND status='OPEN' AND account_id=? ORDER BY id DESC LIMIT 1",
             (symbol, account_id),
         ).fetchone()
+        protection = {}
+        if metadata and isinstance(metadata.get("protection"), dict):
+            protection = metadata["protection"]
+        entry_price = executed_price
+        stop_loss = protection.get("stop_loss")
+        take_profit = protection.get("take_profit")
+        risk_amount = protection.get("risk_amount_usd")
+        protection_json = _json_object(protection, "protection") if protection else None
+        if protection:
+            entry_price = _finite_number(entry_price, "entry_price", minimum=0, allow_zero=False)
+            stop_loss = _finite_number(stop_loss, "stop_loss", minimum=0, allow_zero=False)
+            take_profit = _finite_number(take_profit, "take_profit", minimum=0, allow_zero=False)
+            risk_amount = _finite_number(risk_amount, "risk_amount_usd", minimum=0, allow_zero=False)
+            if not stop_loss < entry_price < take_profit:
+                raise ValidationError("protección de posición inválida para el precio ejecutado")
+        if row:
+            # The risk layer currently authorizes one protected entry per symbol;
+            # never merge a new risk plan into an existing position silently.
+            if protection:
+                raise ValidationError("no se puede fusionar un nuevo plan SL/TP con una posición existente")
         old_qty = float(row["quantity"]) if row else 0.0
         old_cost = float(row["cost_basis"]) if row else 0.0
         new_qty = old_qty + quantity
@@ -949,8 +1203,10 @@ class Database:
             position_id = int(row["id"])
         else:
             cur = conn.execute(
-                "INSERT INTO positions(symbol, quantity, cost_basis, status, opened_at, updated_at, account_id) VALUES (?, ?, ?, 'OPEN', ?, ?, ?)",
-                (symbol, new_qty, new_cost, now, now, account_id),
+                "INSERT INTO positions(symbol, quantity, cost_basis, status, opened_at, updated_at, account_id, entry_price, stop_loss, take_profit, risk_amount, protection_json) "
+                "VALUES (?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (symbol, new_qty, new_cost, now, now, account_id,
+                 entry_price if protection else None, stop_loss, take_profit, risk_amount, protection_json),
             )
             position_id = int(cur.lastrowid)
         conn.execute("UPDATE accounts SET cash=?, updated_at=? WHERE account_id=?",
@@ -969,6 +1225,12 @@ class Database:
              timestamp: str | None = None,
              metadata: dict[str, Any] | None = None,
              account_id: str = "default") -> int:
+        """Primitiva de persistencia interna; no es una ruta de ejecución.
+
+        La aplicación debe ejecutar SELL pasando por RiskManager y
+        PaperTradingEngine. No llamar este método desde UI, API o motores de
+        señales; los call sites de producción se cubren con una prueba estática.
+        """
         with self.transaction() as conn:
             return self.sell_in_transaction(
                 conn, symbol, quantity, price, commission_rate,
@@ -983,7 +1245,7 @@ class Database:
                             timestamp: str | None = None,
                             metadata: dict[str, Any] | None = None,
                             account_id: str = "default") -> int:
-        """Registra la venta dentro de la transacción que proporciona el caller."""
+        """Persiste una venta dentro de la transacción autorizada del Paper Engine."""
         symbol = _symbol(symbol)
         quantity = _finite_number(quantity, "quantity", minimum=0, allow_zero=False)
         price = _finite_number(price, "price", minimum=0, allow_zero=False)
@@ -1026,11 +1288,14 @@ class Database:
         remaining_cost = 0.0 if is_close else old_cost - cost_closed
         position_id = int(row["id"])
         if is_close:
-            conn.execute("UPDATE positions SET quantity=0, cost_basis=0, status='CLOSED', updated_at=? WHERE id=?",
-                         (now, position_id))
+            conn.execute("UPDATE positions SET quantity=0, cost_basis=0, status='CLOSED', last_exit_reason=?, updated_at=? WHERE id=?",
+                         ((metadata or {}).get("exit_reason") if isinstance(metadata, dict) else None,
+                          now, position_id))
         else:
-            conn.execute("UPDATE positions SET quantity=?, cost_basis=?, updated_at=? WHERE id=?",
-                         (remaining_qty, remaining_cost, now, position_id))
+            conn.execute("UPDATE positions SET quantity=?, cost_basis=?, risk_amount=CASE WHEN risk_amount IS NULL THEN NULL ELSE risk_amount * ? END, last_exit_reason=?, updated_at=? WHERE id=?",
+                         (remaining_qty, remaining_cost, remaining_qty / old_qty,
+                          (metadata or {}).get("exit_reason") if isinstance(metadata, dict) else None,
+                          now, position_id))
         new_cash = float(account["cash"]) + proceeds
         new_realized = float(account["realized_pnl"]) + pnl
         _finite_number(new_cash, "cash", minimum=0)
@@ -1113,7 +1378,9 @@ CREATE TABLE IF NOT EXISTS positions (
     id INTEGER PRIMARY KEY, symbol TEXT NOT NULL,
     quantity REAL NOT NULL CHECK(quantity >= 0), cost_basis REAL NOT NULL CHECK(cost_basis >= 0),
     status TEXT NOT NULL CHECK(status IN ('OPEN','CLOSED')),
-    opened_at TEXT NOT NULL, updated_at TEXT NOT NULL, account_id TEXT NOT NULL DEFAULT 'default'
+    opened_at TEXT NOT NULL, updated_at TEXT NOT NULL, account_id TEXT NOT NULL DEFAULT 'default',
+    entry_price REAL, stop_loss REAL, take_profit REAL, risk_amount REAL,
+    protection_json TEXT, last_exit_reason TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_one_open ON positions(symbol) WHERE status='OPEN';
 CREATE TABLE IF NOT EXISTS operations (

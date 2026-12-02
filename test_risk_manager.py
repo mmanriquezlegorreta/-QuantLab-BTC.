@@ -34,7 +34,8 @@ def _market(db, symbol="BTCUSDT", price=100.0, now=None, *, connected=True):
 def _signal(db, symbol="BTCUSDT", side="BUY", now=None):
     now = now or datetime.now(timezone.utc)
     return db.add_signal(symbol, side, model="test_signal",
-                         details={"reason": "unit-test"},
+                         details={"reason": "unit-test",
+                                  "indicators": {"historical_volatility_20": 0.01}},
                          timestamp=now.isoformat().replace("+00:00", "Z"))
 
 
@@ -52,19 +53,67 @@ def test_buy_is_authorized_with_conservative_sizing_without_execution(db):
     signal_id = _signal(db, now=now)
     result = RiskManager(db).evaluate_signal(signal_id, now=now)
     assert result["decision"] == "AUTHORIZED"
-    assert result["values"]["authorized_notional"] == pytest.approx(100)
-    assert result["values"]["authorized_quantity"] == pytest.approx(1)
-    assert result["reserved_cash"] == pytest.approx(101)
+    assert result["values"]["authorized_notional"] == pytest.approx(10 / 1.01)
+    assert result["values"]["authorized_quantity"] == pytest.approx((10 / 1.01) / 100)
+    assert result["values"]["stop_loss"] < result["values"]["planned_entry_price"] < result["values"]["take_profit"]
+    assert result["values"]["risk_amount_usd"] <= result["values"]["risk_budget_usd"]
+    assert result["reserved_cash"] == pytest.approx(10)
     assert db.get_account_summary()["cash"] == pytest.approx(10_000)
     assert db.list_operations() == []
     assert db.get_position("BTCUSDT") is None
+
+
+def test_buy_rejects_missing_or_invalid_volatility_for_protection(db):
+    now = datetime.now(timezone.utc)
+    _account_and_market(db, now=now)
+    signal_id = db.add_signal("BTCUSDT", "BUY", model="test_signal",
+                              details={"reason": "fixture_without_volatility"},
+                              timestamp=now.isoformat())
+    result = RiskManager(db).evaluate_signal(signal_id, now=now)
+    assert result["decision"] == "REJECTED"
+    assert result["reason"] == "proteccion_sl_tp_no_disponible_o_invalida"
+    assert db.list_operations() == []
+    assert db.get_position("BTCUSDT") is None
+
+
+def test_risk_sizing_obeys_trade_order_exposure_and_loss_budget(db):
+    now = datetime.now(timezone.utc)
+    _account_and_market(db, capital=50_000, now=now)
+    signal_id = _signal(db, now=now)
+    result = RiskManager(db).evaluate_signal(signal_id, now=now)
+    values = result["values"]
+    assert result["decision"] == "AUTHORIZED"
+    assert values["authorized_notional"] <= 10
+    assert values["authorized_quantity"] * values["planned_entry_price"] <= 10
+    assert values["risk_amount_usd"] <= values["risk_budget_usd"]
+    assert values["asset_exposure"] + values["authorized_notional"] <= values["asset_exposure_limit"]
+    assert values["portfolio_exposure"] + values["authorized_notional"] <= values["portfolio_exposure_limit"]
+
+
+def test_proposed_notional_exceeding_asset_exposure_is_rejected(db):
+    now = datetime.now(timezone.utc)
+    _account_and_market(db, capital=10_000, now=now)
+    config = RiskConfig(max_asset_exposure_fraction=0.01,
+                        max_risk_fraction_per_trade=0.5,
+                        max_trade_fraction_equity=0.5,
+                        max_order_notional_usd=500)
+    manager = RiskManager(db, config=config)
+    first = _signal(db, now=now)
+    assert manager.evaluate_signal(first, proposed_notional=90, now=now)["decision"] == "AUTHORIZED"
+    second = _signal(db, now=now + timedelta(seconds=1))
+    _market(db, now=now + timedelta(seconds=1))
+    result = manager.evaluate_signal(second, proposed_notional=20, now=now + timedelta(seconds=1))
+    assert result["decision"] == "REJECTED"
+    assert result["reason"] == "exposicion_maxima_por_activo_excedida"
 
 
 def test_insufficient_cash_is_rejected(db):
     now = datetime.now(timezone.utc)
     _account_and_market(db, capital=100, now=now)
     signal_id = _signal(db, now=now)
-    result = RiskManager(db, config=RiskConfig(max_trade_fraction_equity=1.0)).evaluate_signal(
+    result = RiskManager(db, config=RiskConfig(
+        max_trade_fraction_equity=1.0, max_risk_fraction_per_trade=1.0,
+        max_order_notional_usd=200)).evaluate_signal(
         signal_id, proposed_notional=100, now=now,
     )
     assert result["decision"] == "REJECTED"
@@ -82,12 +131,12 @@ def test_asset_exposure_limit_rejects_excessive_buy(db):
     _account_and_market(db, now=now)
     db.buy("BTCUSDT", 9, 100)
     signal_id = _signal(db, now=now)
-    config = RiskConfig(max_trade_fraction_equity=0.05)
+    config = RiskConfig(max_trade_fraction_equity=0.05, max_order_notional_usd=500)
     result = RiskManager(db, config=config).evaluate_signal(
         signal_id, proposed_notional=200, now=now,
     )
     assert result["decision"] == "REJECTED"
-    assert result["reason"] == "exposicion_maxima_por_activo_excedida"
+    assert result["reason"] == "posicion_abierta_no_admite_apilar_otra_entrada"
     assert result["values"]["asset_exposure"] == pytest.approx(900)
 
 
@@ -97,7 +146,7 @@ def test_total_portfolio_exposure_limit_rejects_excessive_buy(db):
     db.buy("ETHUSDT", 50, 100)
     _market(db, "BTCUSDT", 100, now)
     signal_id = _signal(db, "BTCUSDT", now=now)
-    config = RiskConfig(max_trade_fraction_equity=0.1,
+    config = RiskConfig(max_trade_fraction_equity=0.1, max_order_notional_usd=500,
                         max_asset_exposure_fraction=0.5,
                         max_portfolio_exposure_fraction=0.5)
     result = RiskManager(db, config=config).evaluate_signal(
@@ -291,14 +340,16 @@ def test_concurrent_distinct_buys_reserve_cash_before_authorizing_next(db):
     signal_ids = [_signal(db, "BTCUSDT", now=now), _signal(db, "ETHUSDT", now=now)]
     manager = RiskManager(db, config=RiskConfig(
         max_trade_fraction_equity=0.9,
+            max_risk_fraction_per_trade=1.0,
+            max_order_notional_usd=90,
         max_asset_exposure_fraction=1.0,
         max_portfolio_exposure_fraction=1.0,
     ))
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda signal_id: manager.evaluate_signal(signal_id, now=now),
                                 signal_ids))
-    assert sum(result["decision"] == "AUTHORIZED" for result in results) == 1
-    assert sum(result["decision"] == "REJECTED" for result in results) == 1
+    assert sum(result["decision"] == "AUTHORIZED" for result in results) == 2
+    assert sum(result["reserved_cash"] for result in results) <= 100
     assert db.get_account_summary()["cash"] == pytest.approx(100)
 
 

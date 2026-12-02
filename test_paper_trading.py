@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 
 import pytest
 
@@ -24,7 +25,8 @@ def setup(tmp_path):
 def market(db, symbol, price, now, connected=True):
     stamp = now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     db.record_market_update(symbol, price, timestamp=stamp, received_at=stamp,
-                            details={"connected": connected, "status": "connected" if connected else "disconnected"})
+                            details={"connected": connected, "status": "connected" if connected else "disconnected",
+                                     "data_quality_status": "FRESH" if connected else "DISCONNECTED"})
     if not connected:
         db.record_market_status(symbol, {"connected": False, "status": "disconnected"}, timestamp=stamp)
 
@@ -32,7 +34,9 @@ def market(db, symbol, price, now, connected=True):
 def authorize(db, risk, side, symbol="BTCUSDT", now=None, **kwargs):
     now = now or datetime.now(timezone.utc)
     stamp = now.isoformat().replace("+00:00", "Z")
-    signal_id = db.add_signal(symbol, side, model="paper-test", timestamp=stamp)
+    signal_id = db.add_signal(symbol, side, model="paper-test",
+                              details={"indicators": {"historical_volatility_20": 0.01}},
+                              timestamp=stamp)
     decision = risk.evaluate_signal(signal_id, now=now, **kwargs)
     return decision
 
@@ -45,8 +49,57 @@ def test_authorized_buy_applies_commission_and_slippage(setup):
     result = engine.execute_authorization(auth["risk_decision_id"], now=now)
     assert result["status"] == "EXECUTED"
     assert result["executed_price"] == pytest.approx(102)
-    assert db.get_account_summary()["cash"] == pytest.approx(10_000 - 103.02)
+    assert result["values"]["order_notional_usd"] <= 10
+    assert result["values"]["risk_amount_usd"] <= result["values"]["risk_budget_usd"]
+    assert db.get_account_summary()["cash"] == pytest.approx(
+        10_000 - result["quantity"] * 102 * 1.01)
     assert db.list_operations()[0]["commission"] > 0
+    position = db.get_position("BTCUSDT")
+    assert position["stop_loss"] < position["entry_price"] < position["take_profit"]
+
+
+@pytest.mark.parametrize("trigger", ["stop_loss", "take_profit"])
+def test_protective_stop_and_target_exit_through_risk_manager(setup, trigger):
+    db, risk, engine = setup
+    now = datetime.now(timezone.utc)
+    market(db, "BTCUSDT", 100, now)
+    buy = authorize(db, risk, "BUY", now=now)
+    executed = engine.execute_authorization(buy["risk_decision_id"], now=now)
+    assert executed["status"] == "EXECUTED"
+    position = db.get_position("BTCUSDT")
+    breached = (position["stop_loss"] - 0.05 if trigger == "stop_loss"
+                else position["take_profit"] + 0.05)
+    later = now + timedelta(seconds=2)
+    market(db, "BTCUSDT", breached, later)
+    exits = engine.evaluate_protective_exits(now=later)
+    assert len(exits) == 1
+    assert exits[0]["risk_decision"] == "AUTHORIZED"
+    assert exits[0]["exit_reason"] == trigger
+    result = engine.execute_authorization(exits[0]["risk_decision_id"], now=later)
+    assert result["status"] == "EXECUTED"
+    assert db.get_position("BTCUSDT") is None
+    operation = db.list_operations(limit=1)[0]
+    assert json.loads(operation["metadata_json"])["exit_reason"] == trigger
+    conn = db.connect()
+    try:
+        closed = conn.execute("SELECT last_exit_reason FROM positions WHERE symbol='BTCUSDT' AND status='CLOSED'").fetchone()
+        assert closed["last_exit_reason"] == trigger
+    finally:
+        conn.close()
+
+
+def test_stale_quote_does_not_trigger_protective_exit(setup):
+    db, risk, engine = setup
+    now = datetime.now(timezone.utc)
+    market(db, "BTCUSDT", 100, now)
+    buy = authorize(db, risk, "BUY", now=now)
+    assert engine.execute_authorization(buy["risk_decision_id"], now=now)["status"] == "EXECUTED"
+    position = db.get_position("BTCUSDT")
+    stale = now + timedelta(seconds=20)
+    market(db, "BTCUSDT", position["stop_loss"] - 1,
+           now - timedelta(seconds=20))
+    assert engine.evaluate_protective_exits(now=stale) == []
+    assert db.get_position("BTCUSDT") is not None
 
 
 def test_sell_partial_and_full_close(setup):

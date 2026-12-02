@@ -12,6 +12,7 @@ from comun.base_datos import Database
 import api.main as api_module
 from api.main import create_app
 from servicios.historical_data import HistoricalDataBackfiller
+from servicios.alpaca_execution_ledger import AlpacaExecutionLedger
 from servicios.market_data import MarketDataEngine, _WRAPPER_CLASS
 from servicios.runtime_lock import MarketDataProcessLock
 from servicios.signal_engine import SignalEngine
@@ -70,6 +71,93 @@ def client(tmp_path, monkeypatch):
 
 def _auth(client):
     return ("quantlab-test", "test-secret")
+
+
+def test_alpaca_paper_read_only_routes_and_risk_context(tmp_path, monkeypatch):
+    class FakeAlpacaAdapter:
+        def get_account(self):
+            return {"provider": "alpaca_paper", "environment": "PAPER", "crypto_status": "ACTIVE",
+                    "cash": 50_000.0, "equity": 50_000.0, "buying_power": 100_000.0}
+        def get_eligible_assets(self):
+            return {"count": 9, "eligible_count": 9, "crypto_status": "ACTIVE", "assets": []}
+        def get_positions(self): return []
+        def get_orders(self, *, limit=20): return []
+        def get_fills(self, *, limit=100): return []
+        def get_portfolio(self):
+            return {"account": self.get_account(), "assets": self.get_eligible_assets(),
+                    "positions": {"count": 0, "items": []}, "orders": {"count": 0, "items": []},
+                    "fills": {"count": 0, "items": []}, "ledger_source": "alpaca_paper_api",
+                    "local_paper_ledger_separate": True}
+        def get_risk_context(self):
+            return {"usable_for_risk": True, "account_cash": 50_000.0, "account_equity": 50_000.0,
+                    "risk_capital_limit": 50_000.0, "risk_available_cash": 50_000.0,
+                    "risk_equity": 50_000.0, "buying_power_ignored": True}
+        def close(self): pass
+
+    monkeypatch.setenv("QUANTLAB_API_USERNAME", "quantlab-test")
+    monkeypatch.setenv("QUANTLAB_API_PASSWORD", "test-secret")
+    monkeypatch.setenv("QUANTLAB_MARKET_DATA_LOCK_PATH", str(tmp_path / "alpaca.lock"))
+    db = Database(tmp_path / "alpaca_api.sqlite")
+    db.initialize()
+    db.initialize_account(50_000, account_id="paper_50000")
+    app = create_app(db, FakeMarketEngine(db), alpaca_adapter=FakeAlpacaAdapter(),
+                     alpaca_execution_ledger=AlpacaExecutionLedger(tmp_path / "alpaca-sidecar.sqlite"),
+                     account_id="paper_50000", alpaca_risk_authorization_enabled=True)
+    with TestClient(app) as client:
+        assert client.get("/alpaca/portfolio").status_code == 401
+        result = client.get("/alpaca/portfolio", auth=_auth(client))
+        assert result.status_code == 200
+        payload = result.json()
+        assert payload["account"]["environment"] == "PAPER"
+        assert payload["account"]["cash"] == 50_000
+        assert payload["local_paper_ledger_separate"] is True
+        risk = client.get("/alpaca/risk-context", auth=_auth(client))
+        assert risk.status_code == 200
+        assert risk.json()["risk_capital_limit"] == 50_000
+        assert risk.json()["risk_available_cash"] == 50_000
+        assert risk.json()["buying_power_ignored"] is True
+        for route in ("/alpaca/account", "/alpaca/assets", "/alpaca/positions",
+                      "/alpaca/orders", "/alpaca/fills", "/alpaca/portfolio",
+                      "/alpaca/risk-context", "/alpaca/risk-decisions"):
+            assert app.openapi()["paths"][route].keys() == {"get"}
+        assert db.get_account_summary(account_id="paper_50000")["initial_capital"] == 50_000
+        status = client.get("/alpaca/execution/status", auth=_auth(client))
+        assert status.status_code == 200
+        assert status.json()["state"] == "stopped"
+        assert status.json()["enabled_by_configuration"] is False
+        assert status.json()["automatic_start_on_restart"] is False
+        assert status.json()["risk_authorization_enabled"] is True
+        assert status.json()["max_order_notional_usd"] == 10.0
+        assert client.get("/alpaca/execution/orders", auth=_auth(client)).status_code == 200
+        assert callable(app.state.runtime.signal_engine._alpaca_risk_evaluator)
+        decisions = client.get("/alpaca/risk-decisions", auth=_auth(client))
+        assert decisions.status_code == 200
+        assert decisions.json() == {
+            "ledger_source": "alpaca_paper_separate_sqlite", "count": 0, "decisions": []
+        }
+        start = client.post("/alpaca/execution/start", auth=_auth(client))
+        assert start.status_code == 409
+        assert start.json()["detail"] == "alpaca_execution_feature_flag_disabled"
+        assert not (tmp_path / "alpaca-sidecar.sqlite").exists()
+
+
+def test_alpaca_risk_authorization_is_opt_in_and_independent_of_execution(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANTLAB_API_USERNAME", "quantlab-test")
+    monkeypatch.setenv("QUANTLAB_API_PASSWORD", "test-secret")
+    monkeypatch.setenv("QUANTLAB_MARKET_DATA_LOCK_PATH", str(tmp_path / "alpaca-risk.lock"))
+    monkeypatch.setenv("QUANTLAB_ALPACA_EXECUTION_ENABLED", "false")
+    monkeypatch.delenv("QUANTLAB_ALPACA_RISK_AUTHORIZATION_ENABLED", raising=False)
+    db = Database(tmp_path / "alpaca-risk.sqlite")
+    db.initialize()
+    app = create_app(db, FakeMarketEngine(db),
+                     alpaca_execution_ledger=AlpacaExecutionLedger(tmp_path / "alpaca-risk-sidecar.sqlite"))
+    assert app.state.runtime.signal_engine._alpaca_risk_evaluator is None
+    with TestClient(app) as client:
+        status = client.get("/alpaca/execution/status", auth=("quantlab-test", "test-secret"))
+        assert status.status_code == 200
+        assert status.json()["enabled_by_configuration"] is False
+        assert status.json()["risk_authorization_enabled"] is False
+    assert not (tmp_path / "alpaca-risk-sidecar.sqlite").exists()
 
 
 def test_backfill_enabled_by_default_and_explicit_true(tmp_path, monkeypatch):
@@ -443,6 +531,97 @@ def test_account_positions_operations_and_signals_use_persistent_database(client
     signals = client.get("/signals").json()
     assert signals["count"] == 1
     assert signals["signals"][0]["details"] == {"source": "test"}
+
+
+def test_signals_endpoint_paginates_filters_and_sorts_on_sqlite(client):
+    db = client.database
+    for index in range(30):
+        symbol = "BTCUSDT" if index % 2 == 0 else "ETHUSDT"
+        side = ("BUY", "SELL", "HOLD")[index % 3]
+        db.add_signal(symbol, side, model="technical_v1" if index < 20 else "legacy",
+                      details={"price": 100 + index, "reason": "cross confirmed" if side == "BUY" else "filter"},
+                      timestamp=f"2026-11-{1 + index // 10:02d}T00:{index % 60:02d}:00Z")
+
+    page = client.get("/signals?limit=10&offset=10&sort_by=symbol&sort_dir=asc")
+    assert page.status_code == 200
+    payload = page.json()
+    assert payload["count"] == 10
+    assert payload["total"] == 30
+    assert payload["offset"] == 10
+    assert payload["has_more"] is True
+    assert [row["symbol"] for row in payload["signals"]] == sorted(row["symbol"] for row in payload["signals"])
+
+    filtered = client.get(
+        "/signals?limit=25&symbol=BTCUSDT&signal=BUY&strategy=technical_v1&"
+        "price=1&reason=cross&status=PENDING&date_from=2026-11-01&date_to=2026-11-03"
+    )
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] > 0
+    assert all(row["symbol"] == "BTCUSDT" and row["signal"] == "BUY" for row in filtered.json()["signals"])
+    assert all(row["risk_decision"] is None for row in filtered.json()["signals"])
+    assert client.get("/signals?limit=20").status_code == 422
+
+
+def test_signal_indicators_endpoint_returns_latest_persisted_engine_values(client):
+    db = client.database
+    db.add_signal("ETHUSDT", "BUY", model="technical_v1", timestamp="2026-11-27T12:00:00Z",
+                  details={"interval": "Min1", "price": 3500.5,
+                           "candle_timestamp": "2026-11-27T12:00:00Z", "reason": "real engine output",
+                           "indicators": {"sma_20": 3490.0, "ema_9": 3501.0, "ema_21": 3498.0,
+                                          "rsi_14": 58.2, "historical_volatility_20": 0.012,
+                                          "momentum_10": 0.003}})
+    db.add_signal("ETHUSDT", "HOLD", model="technical_v1", timestamp="2026-11-27T12:01:00Z",
+                  details={"interval": "Min1", "price": 3502,
+                           "candle_timestamp": "2026-11-27T12:01:00Z", "reason": "latest persisted",
+                           "indicators": {"sma_20": 3491.0, "ema_9": 3502.0, "ema_21": 3499.0,
+                                          "rsi_14": 59.0, "historical_volatility_20": 0.011,
+                                          "momentum_10": 0.004}})
+    response = client.get("/signals/indicators?symbol=ETHUSDT")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["source"] == "persisted_signal_engine_output"
+    assert payload["count"] == 1
+    snapshot = payload["indicators"][0]
+    assert snapshot["symbol"] == "ETHUSDT"
+    assert snapshot["interval"] == "Min1"
+    assert snapshot["candle_timestamp"] == "2026-11-27T12:01:00Z"
+    assert snapshot["price"] == 3502
+    assert snapshot["indicators"]["sma_20"] == 3491
+
+
+def test_signal_indicator_history_uses_only_closed_candles_and_persisted_values(client):
+    db = client.database
+    start = datetime(2026, 11, 27, 12, 0, tzinfo=timezone.utc)
+    for index, close in enumerate((100.0, 101.0, 99.5)):
+        candle_start = start.replace(minute=index).isoformat().replace("+00:00", "Z")
+        db.add_candle("BTCUSDT", "Min1", candle_start, close, close + 1, close - 1,
+                      close, 12 + index, closed=True, source="fixture")
+        if index != 1:
+            candle_close = (start.replace(minute=index).timestamp() + 60)
+            close_stamp = datetime.fromtimestamp(candle_close, timezone.utc).isoformat().replace("+00:00", "Z")
+            db.add_signal("BTCUSDT", "HOLD", model="technical_v1", timestamp=close_stamp,
+                          details={"interval": "Min1", "candle_timestamp": close_stamp,
+                                   "indicators": {"sma_20": 98.0 + index,
+                                                  "ema_9": 99.0 + index,
+                                                  "ema_21": 97.0 + index}})
+    # Another interval is advertised only because a real closed candle exists for it.
+    db.add_candle("BTCUSDT", "Min5", "2026-11-27T11:55:00Z", 98, 102, 97, 101, 35,
+                  closed=True, source="fixture")
+
+    response = client.get("/signals/indicators/history?symbol=BTCUSDT&interval=Min1&limit=10")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["available_intervals"] == ["Min1", "Min5"]
+    assert payload["interval"] == "Min1"
+    assert len(payload["candles"]) == 3
+    assert all(candle["closed"] for candle in payload["candles"])
+    assert payload["candles"][0]["close"] == 100
+    assert payload["candles"][0]["indicators"]["sma_20"] == 98
+    assert payload["candles"][1]["indicators"] == {}
+    assert payload["candles"][2]["indicators"]["ema_9"] == 101
+
+    unavailable = client.get("/signals/indicators/history?symbol=BTCUSDT&interval=Min15")
+    assert unavailable.status_code == 422
 
 
 def test_pause_requires_running_engine(client):

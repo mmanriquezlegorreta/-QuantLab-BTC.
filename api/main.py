@@ -17,6 +17,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Query, Request, Response, status
@@ -37,6 +38,16 @@ from servicios.risk_manager import RiskManager
 from servicios.paper_trading import PaperTradingEngine, PaperTradingConfig
 from servicios.ollama_agent import OllamaAgent
 from servicios.runtime_lock import MarketDataAlreadyRunning, MarketDataProcessLock
+from servicios.alpaca_paper_adapter import (
+    AlpacaAdapterError,
+    AlpacaPaperAdapter,
+    AlpacaRiskContextProvider,
+)
+from servicios.alpaca_execution_ledger import AlpacaExecutionLedger
+from servicios.alpaca_paper_execution import (
+    ALPACA_TEST_ORDER_NOTIONAL_CAP_USD,
+    AlpacaPaperExecutionEngine,
+)
 
 
 LOGGER = logging.getLogger("quantlab.api")
@@ -370,6 +381,10 @@ def create_app(database: Database | None = None,
                paper_engine: PaperTradingEngine | None = None,
                ollama_agent: OllamaAgent | None = None,
                historical_backfiller: HistoricalDataBackfiller | None = None,
+               alpaca_adapter: AlpacaPaperAdapter | None = None,
+               alpaca_execution_ledger: AlpacaExecutionLedger | None = None,
+               alpaca_execution_enabled: bool | None = None,
+               alpaca_risk_authorization_enabled: bool | None = None,
                *, max_quote_age_seconds: float | None = None,
                account_id: str = "default",
                account_initial_capital: float | None = None,
@@ -398,6 +413,44 @@ def create_app(database: Database | None = None,
                             historical_backfiller=selected_backfiller,
                             max_quote_age_seconds=max_age, account_id=account_id)
     selected_ollama = ollama_agent or OllamaAgent(selected_db, account_id=account_id)
+    selected_alpaca = alpaca_adapter or AlpacaPaperAdapter(
+        timeout_seconds=float(os.getenv("ALPACA_REQUEST_TIMEOUT_SECONDS", "8"))
+    )
+    selected_alpaca_risk_source = AlpacaRiskContextProvider(selected_alpaca)
+    project_root = Path(__file__).resolve().parents[1]
+    alpaca_ledger_path = Path(os.getenv(
+        "QUANTLAB_ALPACA_LEDGER_PATH", str(project_root / "data" / "alpaca_paper_ledger.sqlite")
+    )).expanduser()
+    if not alpaca_ledger_path.is_absolute():
+        alpaca_ledger_path = project_root / alpaca_ledger_path
+    selected_alpaca_ledger = alpaca_execution_ledger or AlpacaExecutionLedger(
+        alpaca_ledger_path
+    )
+    if selected_alpaca_ledger.path == selected_db.path.resolve():
+        raise ValueError("el ledger Alpaca debe usar una SQLite distinta de la cuenta local")
+    execution_enabled = (_env_bool("QUANTLAB_ALPACA_EXECUTION_ENABLED", default=False)
+                         if alpaca_execution_enabled is None else bool(alpaca_execution_enabled))
+    risk_authorization_enabled = (
+        _env_bool("QUANTLAB_ALPACA_RISK_AUTHORIZATION_ENABLED", default=False)
+        if alpaca_risk_authorization_enabled is None
+        else bool(alpaca_risk_authorization_enabled)
+    )
+    selected_alpaca_execution = AlpacaPaperExecutionEngine(
+        adapter=selected_alpaca, ledger=selected_alpaca_ledger, database=selected_db,
+        risk_manager=runtime.risk_manager, signal_engine=runtime.signal_engine,
+        risk_data_source=selected_alpaca_risk_source, local_paper_engine=runtime.paper_engine,
+        execution_enabled=execution_enabled,
+        max_order_notional_usd=ALPACA_TEST_ORDER_NOTIONAL_CAP_USD,
+        poll_interval_seconds=float(os.getenv("ALPACA_EXECUTION_POLL_SECONDS", "0.5")),
+        reconcile_interval_seconds=float(os.getenv("ALPACA_RECONCILE_SECONDS", "10")),
+    )
+    # Risk authorization is an explicit independent opt-in. When enabled,
+    # actionable signals write only to Alpaca's sidecar, even if order
+    # execution remains disabled.
+    if risk_authorization_enabled:
+        runtime.signal_engine.set_alpaca_risk_evaluator(
+            selected_alpaca_execution.evaluate_signal
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -411,6 +464,8 @@ def create_app(database: Database | None = None,
             await runtime.start()
         yield
         await selected_ollama.stop_periodic_summaries()
+        await selected_alpaca_execution.stop(cancel_open=False)
+        await asyncio.to_thread(selected_alpaca.close)
         await runtime.paper_engine.stop()
         await runtime.stop()
 
@@ -427,6 +482,10 @@ def create_app(database: Database | None = None,
     app.state.risk_manager = runtime.risk_manager
     app.state.paper_engine = runtime.paper_engine
     app.state.ollama_agent = selected_ollama
+    app.state.alpaca_paper_adapter = selected_alpaca
+    app.state.alpaca_risk_data_source = selected_alpaca_risk_source
+    app.state.alpaca_execution_ledger = selected_alpaca_ledger
+    app.state.alpaca_paper_execution = selected_alpaca_execution
 
     @app.post("/auth/session", tags=["authentication"])
     async def create_browser_session(
@@ -608,13 +667,161 @@ def create_app(database: Database | None = None,
                                         account_id=runtime.account_id)
         return {"count": len(rows), "operations": rows}
 
-    @app.get("/signals", tags=["signals"])
-    async def signals(limit: int = Query(default=100, ge=1, le=1000)):
+    async def alpaca_read(method: str, *args, **kwargs):
         try:
-            rows = await asyncio.to_thread(selected_db.list_signals, limit=limit)
+            return await asyncio.to_thread(getattr(selected_alpaca, method), *args, **kwargs)
+        except AlpacaAdapterError as exc:
+            LOGGER.warning(
+                "Alpaca Paper consulta fallida category=%s upstream_status=%s upstream_code=%s",
+                exc.category, exc.status_code, exc.upstream_code,
+            )
+            raise HTTPException(
+                status_code=exc.http_status,
+                detail={"provider": "alpaca_paper", "error": exc.category,
+                        "upstream_status": exc.status_code,
+                        "upstream_code": exc.upstream_code,
+                        "message": exc.upstream_message},
+            ) from None
+
+    @app.get("/alpaca/account", tags=["alpaca"], dependencies=[Depends(_control_auth)])
+    async def alpaca_account():
+        return await alpaca_read("get_account")
+
+    @app.get("/alpaca/assets", tags=["alpaca"], dependencies=[Depends(_control_auth)])
+    async def alpaca_assets():
+        return await alpaca_read("get_eligible_assets")
+
+    @app.get("/alpaca/positions", tags=["alpaca"], dependencies=[Depends(_control_auth)])
+    async def alpaca_positions():
+        rows = await alpaca_read("get_positions")
+        return {"count": len(rows), "items": rows, "ledger_source": "alpaca_paper_api"}
+
+    @app.get("/alpaca/orders", tags=["alpaca"], dependencies=[Depends(_control_auth)])
+    async def alpaca_orders(limit: int = Query(default=20, ge=1, le=500)):
+        rows = await alpaca_read("get_orders", limit=limit)
+        return {"count": len(rows), "items": rows, "ledger_source": "alpaca_paper_api"}
+
+    @app.get("/alpaca/fills", tags=["alpaca"], dependencies=[Depends(_control_auth)])
+    async def alpaca_fills(limit: int = Query(default=100, ge=1, le=500)):
+        rows = await alpaca_read("get_fills", limit=limit)
+        return {"count": len(rows), "items": rows, "ledger_source": "alpaca_paper_api"}
+
+    @app.get("/alpaca/risk-context", tags=["alpaca", "risk"],
+             dependencies=[Depends(_control_auth)])
+    async def alpaca_risk_context():
+        try:
+            return await asyncio.to_thread(runtime.risk_manager.external_account_context,
+                                           selected_alpaca_risk_source)
+        except AlpacaAdapterError as exc:
+            raise HTTPException(
+                status_code=exc.http_status,
+                detail={"provider": "alpaca_paper", "error": exc.category,
+                        "upstream_status": exc.status_code},
+            ) from None
+
+    @app.get("/alpaca/portfolio", tags=["alpaca", "portfolio"],
+             dependencies=[Depends(_control_auth)])
+    async def alpaca_portfolio():
+        return await alpaca_read("get_portfolio")
+
+    @app.get("/alpaca/execution/status", tags=["alpaca", "execution"],
+             dependencies=[Depends(_control_auth)])
+    async def alpaca_execution_status():
+        return {**selected_alpaca_execution.status_snapshot(),
+                "risk_authorization_enabled": risk_authorization_enabled}
+
+    @app.get("/alpaca/execution/orders", tags=["alpaca", "execution"],
+             dependencies=[Depends(_control_auth)])
+    async def alpaca_execution_orders(limit: int = Query(default=100, ge=1, le=500)):
+        return {"ledger_source": "alpaca_paper_separate_sqlite",
+                "orders": await asyncio.to_thread(selected_alpaca_ledger.list_orders, limit=limit)}
+
+    @app.get("/alpaca/risk-decisions", tags=["alpaca", "risk"],
+             dependencies=[Depends(_control_auth)])
+    async def alpaca_risk_decisions(limit: int = Query(default=100, ge=1, le=1000)):
+        rows = await asyncio.to_thread(selected_alpaca_ledger.list_orders, limit=limit)
+        return {"ledger_source": "alpaca_paper_separate_sqlite",
+                "count": len(rows), "decisions": rows}
+
+    @app.post("/alpaca/execution/start", tags=["alpaca", "execution", "control"],
+              dependencies=[Depends(_control_auth)])
+    async def start_alpaca_execution(
+        max_authorizations_per_run: int | None = Query(default=None, ge=1, le=1000),
+    ):
+        try:
+            return await selected_alpaca_execution.start(
+                max_authorizations_per_run=max_authorizations_per_run
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except AlpacaAdapterError as exc:
+            raise HTTPException(status_code=exc.http_status,
+                                 detail={"provider": "alpaca_paper", "error": exc.category,
+                                         "upstream_status": exc.status_code}) from None
+
+    @app.post("/alpaca/execution/pause", tags=["alpaca", "execution", "control"],
+              dependencies=[Depends(_control_auth)])
+    async def pause_alpaca_execution():
+        return await selected_alpaca_execution.pause()
+
+    @app.post("/alpaca/execution/stop", tags=["alpaca", "execution", "control"],
+              dependencies=[Depends(_control_auth)])
+    async def stop_alpaca_execution():
+        return await selected_alpaca_execution.stop(cancel_open=True)
+
+    @app.post("/alpaca/execution/halt", tags=["alpaca", "execution", "control"],
+              dependencies=[Depends(_control_auth)])
+    async def halt_alpaca_execution():
+        return await selected_alpaca_execution.halt()
+
+    @app.get("/signals/indicators", tags=["signals", "indicators"])
+    async def signal_indicators(symbol: str | None = None):
+        try:
+            rows = await asyncio.to_thread(selected_db.list_latest_signal_indicators, symbol=symbol)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"count": len(rows), "signals": rows}
+        return {"count": len(rows), "indicators": rows, "source": "persisted_signal_engine_output"}
+
+    @app.get("/signals/indicators/history", tags=["signals", "indicators"])
+    async def signal_indicator_history(
+        symbol: str = Query(min_length=1, max_length=100),
+        interval: str | None = Query(default=None, max_length=20),
+        limit: int = Query(default=500, ge=1, le=1000),
+    ):
+        """Serie de velas cerradas y valores de indicador persistidos; solo lectura."""
+        try:
+            return await asyncio.to_thread(
+                selected_db.get_indicator_history, symbol, interval=interval, limit=limit
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/signals", tags=["signals"])
+    async def signals(
+        limit: int = Query(default=25, ge=10, le=100), offset: int = Query(default=0, ge=0),
+        symbol: str | None = Query(default=None, max_length=100),
+        signal: str | None = Query(default=None, max_length=10),
+        date_from: str | None = Query(default=None, max_length=10),
+        date_to: str | None = Query(default=None, max_length=10),
+        strategy: str | None = Query(default=None, max_length=100),
+        price: str | None = Query(default=None, max_length=40),
+        status: str | None = Query(default=None, max_length=20),
+        reason: str | None = Query(default=None, max_length=200),
+        search: str | None = Query(default=None, max_length=200),
+        sort_by: str = Query(default="timestamp", max_length=20),
+        sort_dir: str = Query(default="desc", max_length=4),
+    ):
+        try:
+            rows, total = await asyncio.to_thread(
+                selected_db.list_signals_page, limit=limit, offset=offset, symbol=symbol,
+                signal=signal, date_from=date_from, date_to=date_to, strategy=strategy,
+                price=price, status=status, reason=reason, search=search, sort_by=sort_by,
+                sort_dir=sort_dir, account_id=runtime.account_id,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"count": len(rows), "total": total, "limit": limit, "offset": offset,
+                "has_more": offset + len(rows) < total, "signals": rows}
 
     @app.get("/risk/status", tags=["risk"])
     async def risk_status():

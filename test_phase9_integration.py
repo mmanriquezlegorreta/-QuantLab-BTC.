@@ -115,7 +115,8 @@ def _quote(db, price, now, *, symbol=SYMBOL):
 def _make_buy_signal(db, risk, now, *, symbol=SYMBOL):
     stamp = now.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     signal_id = db.add_signal(symbol, "BUY", model=FIXTURE_SOURCE,
-                              details={"source": FIXTURE_SOURCE}, timestamp=stamp)
+                              details={"source": FIXTURE_SOURCE,
+                                       "indicators": {"historical_volatility_20": 0.01}}, timestamp=stamp)
     return risk.evaluate_signal(signal_id, now=now)
 
 
@@ -395,7 +396,8 @@ def test_fastapi_restart_preserves_finance_decisions_executions_and_mode(tmp_pat
     # ejecuta espontáneamente al recrear FastAPI.
     _quote(db1, 100.0, now, symbol="ETHUSDT")
     pending_signal = db1.add_signal("ETHUSDT", "BUY", model=FIXTURE_SOURCE,
-                                    timestamp=now.isoformat(), details={"source": FIXTURE_SOURCE})
+                                    timestamp=now.isoformat(), details={"source": FIXTURE_SOURCE,
+                                        "indicators": {"historical_volatility_20": 0.01}})
     pending = risk1.evaluate_signal(pending_signal, now=now)
     before = {
         "account": db1.get_account_summary(),

@@ -32,12 +32,14 @@ def test_named_account_is_isolated_and_uses_50000_for_risk_and_paper(tmp_path):
     now = datetime.now(timezone.utc)
     db.record_market_update("BTCUSDT", 100, timestamp=now.isoformat(),
                             received_at=now.isoformat(), details={})
-    signal_id = db.add_signal("BTCUSDT", "BUY", model="test", details={},
+    signal_id = db.add_signal("BTCUSDT", "BUY", model="test",
+                              details={"indicators": {"historical_volatility_20": 0.01}},
                               timestamp=now.isoformat())
     authorization = risk.evaluate_signal(signal_id, now=now)
     assert authorization["decision"] == "AUTHORIZED"
     assert authorization["values"]["initial_capital"] == pytest.approx(50_000)
-    assert authorization["values"]["max_trade_notional"] == pytest.approx(500)
+    assert authorization["values"]["max_order_notional_usd"] == pytest.approx(10)
+    assert authorization["values"]["authorized_notional"] == pytest.approx(10 / 1.01)
 
     result = paper.execute_authorization(authorization["risk_decision_id"], now=now)
     assert result["status"] == "EXECUTED"

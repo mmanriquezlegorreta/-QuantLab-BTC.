@@ -247,50 +247,15 @@ with tab_operaciones:
 
 # ========== ESTRATEGIA ==========
 with tab_estrategia:
-    st.subheader("Ejecución según la señal actual")
+    st.subheader("Señal del modelo heredado · solo lectura")
     st.write(f"Predicción LSTM: **{prediccion*100:.4f}%** → Señal: **{senal}**")
+    st.info(
+        "Esta interfaz heredada es de solo lectura para BUY/SELL. "
+        "Las operaciones deben recorrer Signal Engine, Risk Manager y "
+        "Paper Trading Engine desde la aplicación principal."
+    )
 
-    col_compra, col_venta, col_hold = st.columns(3)
-
-    with col_compra:
-        if st.button("🟢 EJECUTAR BUY", use_container_width=True, type="primary"):
-            if cuenta.efectivo >= 10:
-                op = cuenta.ejecutar_compra(
-                    precio_actual, datetime.utcnow().isoformat(), porcion=0.95
-                )
-                if op:
-                    cuenta.registrar_capital(precio_actual, datetime.utcnow().isoformat())
-                    registrar_decision(
-                        prediccion, "BUY", precio_actual, "BUY",
-                        f"cantidad={op.cantidad:.6f}"
-                    )
-                    st.success(
-                        f"Compra ejecutada: {op.cantidad:.6f} BTC @ ${precio_actual:,.2f}"
-                    )
-                    st.rerun()
-            else:
-                st.warning("Efectivo insuficiente para comprar.")
-
-    with col_venta:
-        if st.button("🔴 EJECUTAR SELL", use_container_width=True):
-            if cuenta.cantidad_btc > 0:
-                op = cuenta.ejecutar_venta(
-                    precio_actual, datetime.utcnow().isoformat(), porcion=1.0
-                )
-                if op:
-                    cuenta.registrar_capital(precio_actual, datetime.utcnow().isoformat())
-                    registrar_decision(
-                        prediccion, "SELL", precio_actual, "SELL",
-                        f"cantidad={op.cantidad:.6f}"
-                    )
-                    st.success(
-                        f"Venta ejecutada: {op.cantidad:.6f} BTC @ ${precio_actual:,.2f}"
-                    )
-                    st.rerun()
-            else:
-                st.warning("No hay BTC en posición para vender.")
-
-    with col_hold:
+    with st.container():
         if st.button("🟡 REGISTRAR HOLD", use_container_width=True):
             registrar_decision(prediccion, "HOLD", precio_actual, "HOLD", "Decisión manual")
             cuenta.registrar_capital(precio_actual, datetime.utcnow().isoformat())
@@ -298,10 +263,7 @@ with tab_estrategia:
             st.rerun()
 
     st.divider()
-    st.caption(
-        "La ejecución usa el precio de cierre más reciente del histórico cargado. "
-        "En producción se conectaría a precio en vivo."
-    )
+    st.caption("No se envían ni simulan órdenes desde esta vista heredada.")
 
 # ========== AUDITORÍA ==========
 with tab_auditoria:

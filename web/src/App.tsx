@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { ApiError, apiRequest, createBrowserSession, deleteBrowserSession } from './api/client'
-import type { Account, AiAnalysis, ApiOperation, MarketAsset, PaperExecution, Position, RiskDecision, Signal } from './api/types'
+import type { Account, AiAnalysis, AlpacaExecutionOrder, AlpacaExecutionStatus, AlpacaPortfolio, ApiOperation, MarketAsset, PaperExecution, Position, RiskDecision, TechnicalIndicatorSnapshot } from './api/types'
 import { usePolling } from './hooks/usePolling'
 import { ErrorNotice } from './components/Primitives'
 import {
-  AiAnalystView, DashboardData, MarketMonitorView, OperationsView, OverviewView, PaperTradingView,
+  AiAnalystView, DashboardData, IndicatorsView, MarketMonitorView, OperationsView, OverviewView, PaperTradingView,
   PortfolioView, RiskCenterView, SettingsView, SignalsView, SystemHealthView,
 } from './views/Views'
 
-type PageId = 'overview' | 'market' | 'signals' | 'portfolio' | 'risk' | 'paper' | 'ai' | 'operations' | 'health' | 'settings'
+type PageId = 'overview' | 'market' | 'signals' | 'indicators' | 'portfolio' | 'risk' | 'paper' | 'ai' | 'operations' | 'health' | 'settings'
 const navigation: { id: PageId; label: string; icon: string; group: string }[] = [
   { id: 'overview', label: 'Overview', icon: '◫', group: 'WORKSPACE' },
   { id: 'market', label: 'Market monitor', icon: '⌁', group: 'WORKSPACE' },
   { id: 'signals', label: 'Signals', icon: '⌖', group: 'WORKSPACE' },
+  { id: 'indicators', label: 'Technical Indicators', icon: '⌁', group: 'WORKSPACE' },
   { id: 'portfolio', label: 'Portfolio', icon: '▤', group: 'WORKSPACE' },
   { id: 'risk', label: 'Risk center', icon: '⛨', group: 'CONTROL' },
   { id: 'paper', label: 'Paper trading', icon: '⇄', group: 'CONTROL' },
@@ -32,6 +33,7 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [latestAi, setLatestAi] = useState<any>()
+  const [alpacaRefreshKey, setAlpacaRefreshKey] = useState(0)
 
   useEffect(() => {
     let active = true
@@ -47,8 +49,11 @@ export default function App() {
   const loadMarketStatus = useCallback((signal: AbortSignal) => apiRequest<any>('/market/status', { signal }), [])
   const loadMarket = useCallback((signal: AbortSignal) => apiRequest<{ assets: MarketAsset[]; count: number }>('/market/assets', { signal }), [])
   const loadAccount = useCallback((signal: AbortSignal) => apiRequest<Account>('/account', { signal }), [])
+  const loadAlpaca = useCallback((signal: AbortSignal) => apiRequest<AlpacaPortfolio>('/alpaca/portfolio', { signal }), [alpacaRefreshKey])
+  const loadAlpacaExecution = useCallback((signal: AbortSignal) => apiRequest<AlpacaExecutionStatus>('/alpaca/execution/status', { signal }), [])
+  const loadAlpacaExecutionOrders = useCallback((signal: AbortSignal) => apiRequest<{ ledger_source: string; orders: AlpacaExecutionOrder[] }>('/alpaca/execution/orders?limit=100', { signal }), [])
   const loadPositions = useCallback((signal: AbortSignal) => apiRequest<{ positions: Position[]; count: number }>('/positions', { signal }), [])
-  const loadSignals = useCallback((signal: AbortSignal) => apiRequest<{ signals: Signal[]; count: number }>('/signals?limit=100', { signal }), [])
+  const loadIndicators = useCallback((signal: AbortSignal) => apiRequest<{ count: number; indicators: TechnicalIndicatorSnapshot[]; source: string }>('/signals/indicators', { signal }), [])
   const loadRisk = useCallback((signal: AbortSignal) => apiRequest<any>('/risk/status', { signal }), [])
   const loadDecisions = useCallback((signal: AbortSignal) => apiRequest<{ decisions: RiskDecision[] }>('/risk/decisions?limit=100', { signal }), [])
   const loadOperations = useCallback((signal: AbortSignal) => apiRequest<{ operations: ApiOperation[] }>('/operations?limit=300', { signal }), [])
@@ -61,8 +66,11 @@ export default function App() {
   const marketStatus = usePolling(loadMarketStatus, 3000)
   const market = usePolling(loadMarket, 1000)
   const account = usePolling(loadAccount, 5000)
+  const alpaca = usePolling(loadAlpaca, 15000, authenticated)
+  const alpacaExecution = usePolling(loadAlpacaExecution, 5000, authenticated)
+  const alpacaExecutionOrders = usePolling(loadAlpacaExecutionOrders, 5000, authenticated)
   const positions = usePolling(loadPositions, 5000)
-  const signals = usePolling(loadSignals, 5000)
+  const indicators = usePolling(loadIndicators, 10000)
   const risk = usePolling(loadRisk, 5000)
   const decisions = usePolling(loadDecisions, 5000)
   const operations = usePolling(loadOperations, 7000)
@@ -70,8 +78,8 @@ export default function App() {
   const executions = usePolling(loadExecutions, 5000, authenticated)
   const aiStatus = usePolling(loadAi, 15000, authenticated)
   const analyses = usePolling(loadAnalyses, 15000, authenticated)
-  const data: DashboardData = useMemo(() => ({ health, marketStatus, market, account, positions, signals, risk, decisions, paper, executions, operations, aiStatus, analyses }),
-    [health, marketStatus, market, account, positions, signals, risk, decisions, paper, executions, operations, aiStatus, analyses])
+  const data: DashboardData = useMemo(() => ({ health, marketStatus, market, account, alpaca, alpacaExecution, alpacaExecutionOrders, positions, indicators, risk, decisions, paper, executions, operations, aiStatus, analyses }),
+    [health, marketStatus, market, account, alpaca, alpacaExecution, alpacaExecutionOrders, positions, indicators, risk, decisions, paper, executions, operations, aiStatus, analyses])
 
   const control = useCallback(async (path: string, body?: unknown) => {
     setBusy(true); setMessage('')
@@ -84,8 +92,10 @@ export default function App() {
 
   const controls = useMemo(() => ({
     authenticated, busy, message,
+    refreshAlpaca: () => setAlpacaRefreshKey((key) => key + 1),
     controlEngine: (action: 'start' | 'pause' | 'stop') => void control(`/engine/${action}`),
     controlPaper: (action: 'start' | 'pause' | 'stop') => void control(`/paper/${action}`),
+    controlAlpaca: (action: 'pause' | 'stop' | 'halt') => void control(`/alpaca/execution/${action}`),
     setEmergency: (mode: string) => void control('/risk/emergency-mode', { mode, reason: 'Cambio solicitado desde QuantLab Web' }),
     analyze: async (kind: 'market' | 'portfolio' | 'signal' | 'decisions', signalId?: number) => {
       const path = kind === 'signal' ? `/ai/analyze/signal/${signalId}` : `/ai/analyze/${kind}`
@@ -125,10 +135,11 @@ export default function App() {
 
   const renderPage = () => {
     switch (page) {
-      case 'overview': return <OverviewView data={data} />
+      case 'overview': return <OverviewView data={data} controls={controls} />
       case 'market': return <MarketMonitorView data={data} />
       case 'signals': return <SignalsView data={data} controls={controls} />
-      case 'portfolio': return <PortfolioView data={data} />
+      case 'indicators': return <IndicatorsView data={data} />
+      case 'portfolio': return <PortfolioView data={data} controls={controls} />
       case 'risk': return <RiskCenterView data={data} controls={controls} />
       case 'paper': return <PaperTradingView data={data} controls={controls} />
       case 'ai': return <AiAnalystView data={data} controls={controls} />

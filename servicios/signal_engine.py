@@ -13,7 +13,7 @@ import statistics
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from comun.base_datos import Database, utc_now
 from servicios.risk_manager import RiskManager
@@ -194,6 +194,7 @@ class SignalEngine:
                 raise ValueError(f"{name} debe ser finito y positivo")
         self.database = database
         self.risk_manager = risk_manager or RiskManager(database)
+        self._alpaca_risk_evaluator: Callable[..., dict[str, Any]] | None = None
         self.config = config or StrategyConfig()
         self.analysis_interval_seconds = analysis_interval_seconds
         self.max_quote_age_seconds = max_quote_age_seconds
@@ -208,6 +209,21 @@ class SignalEngine:
         self.last_cycle_utc: str | None = None
         self.last_errors: dict[str, str] = {}
         self.last_results: dict[str, dict[str, Any]] = {}
+
+    def set_alpaca_risk_evaluator(self, evaluator: Callable[..., dict[str, Any]] | None) -> None:
+        """Attach Alpaca authorization without replacing local Paper risk.
+
+        This callback writes decisions to Alpaca's separate ledger. It does not
+        start the Alpaca executor and is safe to keep configured while execution
+        is disabled.
+        """
+        if evaluator is not None and not callable(evaluator):
+            raise ValueError("evaluator debe ser callable o None")
+        self._alpaca_risk_evaluator = evaluator
+
+    def set_risk_evaluator(self, evaluator: Callable[..., dict[str, Any]] | None) -> None:
+        """Backward-compatible alias for the explicitly separate Alpaca path."""
+        self.set_alpaca_risk_evaluator(evaluator)
 
     def _analyze_symbol(self, symbol: str, market_state: dict[str, Any],
                         now: datetime) -> dict[str, Any] | None:
@@ -279,8 +295,30 @@ class SignalEngine:
             saved_signal = self.database.get_signal_for_candle(symbol, STRATEGY_MODEL, candle_end)
             signal_id = saved_signal["id"] if saved_signal else None
         risk_result = None
+        alpaca_risk_result = None
         if signal_id is not None and decision.signal in {"BUY", "SELL"}:
-            risk_result = self.risk_manager.evaluate_signal(signal_id, now=now)
+            evaluator = self._alpaca_risk_evaluator
+            if evaluator is not None:
+                # With the Alpaca authorization path enabled, actionable
+                # decisions belong exclusively to its external ledger. Do not
+                # create a parallel local Paper authorization for this signal.
+                try:
+                    alpaca_risk_result = evaluator(signal_id, now=now)
+                except Exception as exc:
+                    LOGGER.exception("Falló la evaluación de riesgo Alpaca para %s", symbol)
+                    alpaca_risk_result = {
+                        "decision": "ERROR", "reason": "alpaca_risk_evaluation_failed",
+                        "error_type": type(exc).__name__,
+                    }
+            else:
+                # The existing local Paper flow remains the default when the
+                # separate Alpaca authorization feature is disabled.
+                try:
+                    risk_result = self.risk_manager.evaluate_signal(signal_id, now=now)
+                except Exception as exc:
+                    LOGGER.exception("Falló la evaluación de riesgo local para %s", symbol)
+                    risk_result = {"decision": "ERROR", "reason": "local_risk_evaluation_failed",
+                                   "error_type": type(exc).__name__}
         return {
             "symbol": symbol,
             "signal": decision.signal,
@@ -291,6 +329,7 @@ class SignalEngine:
             "signal_id": signal_id,
             "duplicate": duplicate_signal,
             "risk_decision": risk_result,
+            "alpaca_risk_decision": alpaca_risk_result,
         }
 
     async def analyze_once(self, symbols: list[str],

@@ -81,6 +81,12 @@ class PaperTradingEngine:
                 auth_values = json.loads(decision["values_json"])
             except (TypeError, json.JSONDecodeError):
                 auth_values = {}
+            try:
+                signal_details = json.loads(signal["details_json"]) if signal else {}
+            except (TypeError, json.JSONDecodeError):
+                signal_details = {}
+            if not isinstance(signal_details, dict):
+                signal_details = {}
             quote = conn.execute("SELECT * FROM market_latest WHERE symbol=?", (symbol,)).fetchone()
             status_row = conn.execute("SELECT value_json FROM system_state WHERE key=?", (f"market_data.symbol.{symbol}",)).fetchone()
             reject_reason = None
@@ -125,6 +131,41 @@ class PaperTradingEngine:
                 reject_reason = "reserva_de_efectivo_insuficiente"
             if reject_reason is None and side == "SELL" and requested_qty > reserved_quantity * (1 + 1e-12):
                 reject_reason = "reserva_de_cantidad_insuficiente"
+            protection_record = None
+            if side == "BUY":
+                stop_loss = auth_values.get("stop_loss")
+                take_profit = auth_values.get("take_profit")
+                risk_budget = auth_values.get("risk_budget_usd")
+                risk_per_unit = auth_values.get("risk_per_unit_usd")
+                cap = auth_values.get("max_order_notional_usd")
+                if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                           and math.isfinite(float(value)) and float(value) > 0
+                           for value in (stop_loss, take_profit, risk_budget, risk_per_unit)):
+                    reject_reason = reject_reason or "autorizacion_sin_proteccion_sl_tp"
+                elif exec_price is None or not float(stop_loss) < exec_price < float(take_profit):
+                    reject_reason = reject_reason or "precio_ejecucion_fuera_de_niveles_protegidos"
+                else:
+                    actual_risk = requested_qty * (exec_price - float(stop_loss))
+                    order_notional = requested_qty * exec_price
+                    assessed.update({"planned_stop_loss": float(stop_loss),
+                                     "planned_take_profit": float(take_profit),
+                                     "risk_budget_usd": float(risk_budget),
+                                     "risk_amount_usd": actual_risk,
+                                     "order_notional_usd": order_notional})
+                    if (not math.isfinite(actual_risk) or actual_risk <= 0
+                            or actual_risk > float(risk_budget) * (1 + 1e-12)):
+                        reject_reason = reject_reason or "riesgo_ejecutado_supera_presupuesto"
+                    elif (not isinstance(cap, (int, float)) or isinstance(cap, bool)
+                          or not math.isfinite(float(cap)) or order_notional > float(cap) * (1 + 1e-12)):
+                        reject_reason = reject_reason or "limite_notional_por_orden_excedido"
+                    else:
+                        protection_record = {"stop_loss": float(stop_loss),
+                                             "take_profit": float(take_profit),
+                                             "risk_amount_usd": actual_risk,
+                                             "risk_budget_usd": float(risk_budget),
+                                             "risk_per_unit_usd": float(risk_per_unit),
+                                             "reward_risk_ratio": auth_values.get("reward_risk_ratio"),
+                                             "volatility_20": auth_values.get("historical_volatility_20")}
             if reject_reason is None and side == "SELL":
                 position = conn.execute("SELECT quantity FROM positions WHERE symbol=? AND status='OPEN' "
                                         "AND account_id=? ORDER BY id DESC LIMIT 1",
@@ -137,12 +178,17 @@ class PaperTradingEngine:
             if reject_reason is None:
                 conn.execute("SAVEPOINT paper_operation")
                 try:
-                    metadata = {"risk_decision_id": risk_decision_id, "signal_id": int(decision["signal_id"]), "paper_only": True}
+                    metadata = {"risk_decision_id": risk_decision_id,
+                                "signal_id": int(decision["signal_id"]), "paper_only": True}
                     if side == "BUY":
+                        metadata["protection"] = protection_record
                         op_id = self.database.buy_in_transaction(conn, symbol, requested_qty, price,
                             self.config.commission_rate, slippage_rate=self.config.slippage_rate,
                             timestamp=now_text, metadata=metadata, account_id=self.account_id)
                     else:
+                        exit_reason = signal_details.get("protective_exit_reason") or signal_details.get("reason")
+                        if isinstance(exit_reason, str):
+                            metadata["exit_reason"] = exit_reason[:160]
                         op_id = self.database.sell_in_transaction(conn, symbol, requested_qty, price,
                             self.config.commission_rate, slippage_rate=self.config.slippage_rate,
                             timestamp=now_text, metadata=metadata, account_id=self.account_id)
@@ -180,6 +226,11 @@ class PaperTradingEngine:
         try:
             while not self._stop.is_set():
                 await self._paused.wait()
+                if self.risk_manager is not None:
+                    try:
+                        await asyncio.to_thread(self.evaluate_protective_exits)
+                    except Exception:
+                        LOGGER.exception("Error evaluando protecciones de posiciones Paper")
                 for item in await asyncio.to_thread(self.database.list_pending_risk_authorizations,
                                                     limit=self.config.batch_size,
                                                     account_id=self.account_id):
@@ -211,6 +262,81 @@ class PaperTradingEngine:
                 "last_error": self.last_error, "commission_rate": self.config.commission_rate,
                 "slippage_rate": self.config.slippage_rate,
                 "emergency_mode": self._emergency_status()}
+
+    def evaluate_protective_exits(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Create SELL signals for breached local Paper SL/TP; all pass RiskManager."""
+        if self.risk_manager is None:
+            return []
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None or current.utcoffset() is None:
+            raise ValidationError("now debe incluir zona horaria")
+        current = current.astimezone(timezone.utc)
+        current_text = current.isoformat().replace("+00:00", "Z")
+        triggered = []
+        for position in self.database.list_open_positions(account_id=self.account_id):
+            stop = position.get("stop_loss")
+            target = position.get("take_profit")
+            if not all(isinstance(value, (int, float)) and math.isfinite(float(value))
+                       and float(value) > 0 for value in (stop, target)):
+                continue  # Legacy/unprotected positions are not given invented levels.
+            conn = self.database.connect()
+            try:
+                quote = conn.execute("SELECT price,timestamp FROM market_latest WHERE symbol=?",
+                                     (position["symbol"],)).fetchone()
+                state_row = conn.execute("SELECT value_json FROM system_state WHERE key=?",
+                                         (f"market_data.symbol.{position['symbol']}",)).fetchone()
+                if not quote or not state_row:
+                    continue
+                try:
+                    state = json.loads(state_row["value_json"])
+                    quote_time = datetime.fromisoformat(quote["timestamp"].replace("Z", "+00:00"))
+                    price = float(quote["price"])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                age = (current - quote_time.astimezone(timezone.utc)).total_seconds()
+                if (state.get("connected") is not True
+                        or state.get("data_quality_status") != "FRESH"
+                        or age < -5 or age > self.config.max_quote_age_seconds
+                        or not math.isfinite(price) or price <= 0):
+                    continue
+                exit_reason = ("stop_loss" if price <= float(stop)
+                               else "take_profit" if price >= float(target) else None)
+                if exit_reason is None:
+                    continue
+                prior = conn.execute(
+                    "SELECT s.timestamp, rd.decision, rd.expires_at, pe.status AS execution_status "
+                    "FROM signals s LEFT JOIN risk_decisions rd ON rd.signal_id=s.id "
+                    "LEFT JOIN paper_executions pe ON pe.risk_decision_id=rd.id "
+                    "WHERE s.symbol=? AND s.model='paper_protective_exit' "
+                    "AND json_extract(s.details_json,'$.position_id')=? "
+                    "AND json_extract(s.details_json,'$.protective_exit_reason')=? "
+                    "ORDER BY s.id DESC LIMIT 1",
+                    (position["symbol"], int(position["id"]), exit_reason),
+                ).fetchone()
+            finally:
+                conn.close()
+            if prior:
+                recent = self.risk_manager._parse_timestamp(prior["timestamp"])
+                seconds = (current - recent).total_seconds() if recent else math.inf
+                pending = (prior["decision"] == "AUTHORIZED"
+                           and prior["execution_status"] is None
+                           and prior["expires_at"] and prior["expires_at"] > current_text)
+                if pending or seconds < 60:
+                    continue
+            details = {"strategy": "paper_protective_exit", "interval": "spot_quote",
+                       "generated_at_utc": current_text, "price": price,
+                       "reason": exit_reason, "protective_exit_reason": exit_reason,
+                       "position_id": int(position["id"]), "stop_loss": float(stop),
+                       "take_profit": float(target), "data_source": "fresh_market_latest"}
+            signal_id = self.database.add_signal(position["symbol"], "SELL",
+                                                 model="paper_protective_exit",
+                                                 details=details, timestamp=current_text)
+            decision = self.risk_manager.evaluate_signal(signal_id, now=current)
+            triggered.append({"signal_id": signal_id, "symbol": position["symbol"],
+                              "exit_reason": exit_reason, "risk_decision": decision["decision"],
+                              "risk_decision_id": decision["risk_decision_id"],
+                              "reason": decision["reason"]})
+        return triggered
 
     def _emergency_status(self):
         if self.risk_manager is not None:

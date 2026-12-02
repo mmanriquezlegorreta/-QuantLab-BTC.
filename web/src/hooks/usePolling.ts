@@ -12,10 +12,13 @@ export function usePolling<T>(load: (signal: AbortSignal) => Promise<T>, interva
       controller = new AbortController()
       try {
         const data = await load(controller.signal)
-        if (active) setState({ data, loading: false, updatedAt: new Date() })
+        if (active) {
+          const respondedAt = new Date()
+          setState({ data, loading: false, updatedAt: respondedAt, attemptedAt: respondedAt })
+        }
       } catch (error) {
         if (active && !(error instanceof DOMException && error.name === 'AbortError')) {
-          setState((previous) => ({ ...previous, loading: false, error: error instanceof Error ? error.message : 'Error de conexión' }))
+          setState((previous) => ({ ...previous, loading: false, attemptedAt: new Date(), error: error instanceof Error ? error.message : 'Error de conexión' }))
         }
       } finally {
         if (active) timer = setTimeout(tick, intervalMs)

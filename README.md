@@ -2,7 +2,7 @@
 
 Plataforma académica para monitorear el mercado Spot de MEXC, calcular señales técnicas, aplicar controles deterministas de riesgo y registrar ejecuciones exclusivamente en Paper Trading local.
 
-> **Alcance de ejecución:** los precios y velas provienen del feed público Spot de MEXC. Las operaciones de Paper Trading se simulan y persisten en SQLite local. El proyecto no sincroniza órdenes ni saldos con MEXC Futures Demo y no debe presentarse como un sistema de ejecución real.
+> **Alcance de ejecución:** los precios y velas provienen del feed público Spot de MEXC. El ledger local `paper_50000` permanece separado. Se implementó un ejecutor opcional para Alpaca Paper con ledger SQLite propio y host fijo `https://paper-api.alpaca.markets`. Está **deshabilitado por defecto** (`QUANTLAB_ALPACA_EXECUTION_ENABLED=false`), no inicia con FastAPI y no se ha autorizado ni enviado una orden real Paper. No existe ejecución LIVE ni sincronización con MEXC Futures Demo.
 
 ## Objetivos
 
@@ -54,7 +54,9 @@ MEXC Spot WebSocket ─ Protobuf Min1 ──┘        │
                                                │       ▼
                                                │ PaperTradingEngine ─ SQLite
                                                │
-                               FastAPI ─────────┴──────── React + TypeScript
+                               FastAPI ─────────┼──────── React + TypeScript
+                                                └─ Alpaca Paper GET adapter
+                                                   Portfolio / risk context externo
 ```
 
 ### Módulos principales
@@ -232,6 +234,11 @@ Variables leídas por el código:
 | `QUANTLAB_ENV_FILE` | Archivo `.env` alternativo. |
 | `OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS`, `OLLAMA_NUM_CTX`, `OLLAMA_NUM_PREDICT`, `OLLAMA_PERSIST_ANALYSES`, `OLLAMA_SUMMARY_INTERVAL_SECONDS` | Configuración del agente consultivo local. El default del código para modelo es `llama3.1:8b`; verificar el modelo configurado antes de usar Ollama. |
 | `MEXC_ACCESS_KEY`, `MEXC_SECRET_KEY`, `MEXC_REQUEST_TIMEOUT_SECONDS` | Configuración del módulo separado de consulta privada Futures. No se requieren para el feed público Spot y no se deben agregar al repositorio. |
+| `APCA_API_KEY_ID`, `APCA_API_SECRET_KEY` | Credenciales locales del adaptador de consultas Alpaca Paper. El host está fijado en `https://paper-api.alpaca.markets`; no existe opción de cambiarlo a LIVE. Mantenerlas únicamente en `.env` privado. |
+| `ALPACA_REQUEST_TIMEOUT_SECONDS` | Timeout del adaptador Alpaca Paper; predeterminado `8`. |
+| `QUANTLAB_ALPACA_EXECUTION_ENABLED` | Habilitación operativa explícita del ejecutor externo; default `false`. El proceso nunca lo inicia por sí solo. No habilitar antes de una autorización explícita de prueba. |
+| `QUANTLAB_ALPACA_LEDGER_PATH` | Ledger externo separado; default `data/alpaca_paper_ledger.sqlite`. Nunca debe apuntar a la SQLite financiera local. |
+| `ALPACA_EXECUTION_POLL_SECONDS`, `ALPACA_RECONCILE_SECONDS` | Intervalos de sondeo/reconciliación de órdenes y fills; defaults `0.5` y `10` segundos. |
 
 El archivo `.env.example` contiene únicamente nombres de variables de autenticación vacíos y comentarios. No copiar valores sensibles a ese archivo, al código o al frontend.
 
@@ -262,6 +269,42 @@ Arrancar o detener los LaunchAgents del proyecto:
 Abrir `http://127.0.0.1:5173`, iniciar sesión y verificar `http://127.0.0.1:8000/health`. FastAPI es el punto central del runtime integrado; no ejecutar simultáneamente los runners independientes `servicios/run_market_data.py` o `run_bot.py`.
 
 Paper Trading no arranca automáticamente. Para una presentación, mantenerlo detenido salvo que el operador autorice explícitamente una prueba supervisada.
+
+## Alpaca Paper: ejecución externa opt-in
+
+El adaptador [`servicios/alpaca_paper_adapter.py`](servicios/alpaca_paper_adapter.py) fija el host en `https://paper-api.alpaca.markets`, consulta cuenta/activos/posiciones/órdenes/fills/fees y limita los POST/DELETE del ejecutor a ese host. Las órdenes BUY/SELL son limit IOC; no usa órdenes de mercado. FastAPI expone lecturas y controles autenticados bajo `/alpaca/*`.
+
+La cuenta consultada devolvió `status=ACTIVE`, `crypto_status=ACTIVE`, USD, efectivo y patrimonio de 50,000, Buying Power de 100,000, sin posiciones y sin órdenes/fills en la muestra. Portfolio ahora presenta este snapshot externo en una sección separada de la cuenta SQLite local `paper_50000`.
+
+El mapa de ejecución usa equivalencias explícitas por ticker base: BTCUSDT→BTC/USD, ETHUSDT→ETH/USD, SOLUSDT→SOL/USD, DOGEUSDT→DOGE/USD, AVAXUSDT→AVAX/USD, BCHUSDT→BCH/USD, ADAUSDT→ADA/USD, HYPEUSDT→HYPE/USD, LINKUSDT→LINK/USD, LTCUSDT→LTC/USD, PEPEUSDT→PEPE/USD, UNIUSDT→UNI/USD y XRPUSDT→XRP/USD. La consulta de solo lectura al catálogo Alpaca Paper y el universo Spot MEXC confirmaron estos 13 pares activos y tradables al 27 de noviembre de 2026. El backend vuelve a validar dinámicamente el estado de cuenta, clase crypto, estado activo y `tradable=true` antes de considerarlos elegibles. El mapa no se calcula quitando sufijos y no supone paridad ni convierte USDT a USD. MEXC sigue produciendo señales; para riesgo y ejecución se utilizan bid/ask y timestamps del feed crypto de Alpaca en USD.
+
+Con el motor explícitamente iniciado, `SignalEngine` enruta BUY/SELL al evaluador broker-aware de `RiskManager`, que conserva el `RiskConfig` actual y escribe autorizaciones en `AlpacaExecutionLedger`; HOLD no se ejecuta. Las reservas, decisiones, IDs, estados, fills y fees están en una SQLite separada. La cuenta local `paper_50000` no es fuente ni destino de esos movimientos. Buying Power no se utiliza y el capital de riesgo tiene tope fijo de 50,000 USD.
+
+Cada autorización tiene `client_order_id` determinista y único; la fila se reclama atómicamente antes del envío. Si la respuesta del POST es ambigua, se consulta el ID del cliente y no se repite a ciegas. El conciliador recupera órdenes pendientes tras reinicio y deduplica actividades por ID. Las ejecuciones parciales permanecen rastreadas hasta estado terminal. Pausa, parada y parada de emergencia están protegidas por la sesión de operador; parada/emergencia solicita cancelar solo órdenes del ledger propio.
+
+La cuenta reporta cash y equity en USD, y el mapa USD permite utilizar esa unidad de cuenta sin conversiones. La valoración de riesgo tiene tope de 50,000 USD e ignora Buying Power. Cada operación exige además un bid/ask Alpaca reciente y tamaño de cotización disponible; señales de MEXC solo se usan para el análisis y el control de frescura. La API de cotizaciones usada es `https://data.alpaca.markets/v1beta3/crypto/us/latest/quotes`, exclusivamente GET; las órdenes continúan fijadas a `https://paper-api.alpaca.markets`. [Referencia oficial de últimas cotizaciones](https://docs.alpaca.markets/us/reference/cryptolatestquotes-1)
+
+Una consulta de catálogo valida disponibilidad, pero no garantiza disponibilidad o frescura continua de cotizaciones. Cada autorización requiere una consulta Alpaca reciente para el par concreto; si falta bid/ask o su antigüedad supera 10 segundos, se rechaza. Esto no valida el comportamiento prolongado ni el ciclo de una orden.
+
+El P&L realizado se deriva FIFO de los fills reportados y las actividades de fees; queda marcado incompleto si faltan fees, hay más actividades que el límite leído o las posiciones no concilian. El P&L no realizado se toma de las posiciones Alpaca. Este tratamiento aún requiere una validación GET real posterior a cualquier fill Paper antes de presentarlo como resultado conciliado.
+
+Rutas autenticadas:
+
+- `GET /alpaca/account`
+- `GET /alpaca/assets`
+- `GET /alpaca/positions`
+- `GET /alpaca/orders?limit=20`
+- `GET /alpaca/fills?limit=100`
+- `GET /alpaca/risk-context`
+- `GET /alpaca/portfolio`
+- `GET /alpaca/execution/status`
+- `GET /alpaca/execution/orders?limit=100`
+- `POST /alpaca/execution/start` (autenticado; responde bloqueado si el flag está `false`)
+- `POST /alpaca/execution/pause`
+- `POST /alpaca/execution/stop`
+- `POST /alpaca/execution/halt` (parada y solicitud de cancelación de órdenes propias)
+
+La aceptación de una orden requiere habilitación manual de configuración y llamada al endpoint start; no se habilita en este cambio. La primera operación de prueba requiere autorización independiente. Referencias: [Create Order](https://docs.alpaca.markets/us/reference/postorder), [Crypto Orders](https://docs.alpaca.markets/us/docs/crypto-orders), [Get order by client ID](https://docs.alpaca.markets/us/reference/getorderbyclientorderid), [Account Activities](https://docs.alpaca.markets/us/reference/getaccountactivitiesbyactivitytype-1) y [Crypto Trading and non-USD pairs](https://docs.alpaca.markets/us/docs/crypto-trading-1).
 
 ## Pruebas
 

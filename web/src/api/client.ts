@@ -11,9 +11,37 @@ function basicHeader(credentials: Credentials): Record<string, string> {
 }
 
 async function throwApiError(response: Response): Promise<never> {
-  let detail = `HTTP ${response.status}`
-  try { detail = (await response.json()).detail || detail } catch { /* non JSON response */ }
-  throw new ApiError(String(detail), response.status)
+  let detail: unknown = `HTTP ${response.status}`
+  try { detail = (await response.json()).detail ?? detail } catch { /* non JSON response */ }
+  throw new ApiError(formatApiErrorDetail(detail, response.status), response.status)
+}
+
+export function formatApiErrorDetail(detail: unknown, httpStatus?: number): string {
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) {
+    return typeof httpStatus === 'number' ? `La API respondió con HTTP ${httpStatus}.` : 'La API devolvió un error sin detalle.'
+  }
+  const value = detail as Record<string, unknown>
+  const category = typeof value.error === 'string' ? value.error : ''
+  const messages: Record<string, string> = {
+    not_configured: 'Alpaca Paper no tiene credenciales configuradas en el backend.',
+    timeout: 'Alpaca Paper no respondió dentro del tiempo límite.',
+    connection_error: 'No se pudo establecer conexión con Alpaca Paper.',
+    authentication_or_permission: 'Alpaca Paper rechazó la autenticación o los permisos.',
+    rate_limited: 'Alpaca Paper limitó temporalmente las consultas.',
+    upstream_error: 'Alpaca Paper respondió con un error del proveedor.',
+    invalid_response: 'Alpaca Paper devolvió una respuesta que el backend no pudo interpretar.',
+  }
+  const status = typeof value.upstream_status === 'number' ? value.upstream_status : undefined
+  const code = typeof value.upstream_code === 'string' || typeof value.upstream_code === 'number'
+    ? String(value.upstream_code) : undefined
+  const providerMessage = typeof value.message === 'string' && value.message.trim() ? value.message.trim() : undefined
+  const description = messages[category]
+    || (typeof value.message === 'string' && value.message.trim() ? value.message.trim() : 'La consulta de Alpaca Paper falló.')
+  const providerDetail = [status ? `HTTP ${status} del proveedor` : undefined, code ? `código ${code}` : undefined, providerMessage]
+    .filter(Boolean).join(' · ')
+  const apiDetail = typeof httpStatus === 'number' ? ` (API HTTP ${httpStatus})` : ''
+  return `${description}${providerDetail ? ` ${providerDetail}.` : ''}${apiDetail}`
 }
 
 export async function createBrowserSession(credentials: Credentials): Promise<{ username: string }> {

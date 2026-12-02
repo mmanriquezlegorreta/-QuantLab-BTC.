@@ -47,6 +47,10 @@ from typing import List, Dict, Optional
 import math
 
 
+class RiskAuthorizationRequired(PermissionError):
+    """Se lanza si se intenta operar desde el simulador heredado sin Risk Manager."""
+
+
 @dataclass
 class Operacion:
     """Representa una operación simulada (compra o venta)."""
@@ -107,95 +111,23 @@ class CuentaSimulada:
     # Operaciones
     # ------------------------------------------------------------------
     def ejecutar_compra(self, precio: float, marca_tiempo: str, porcion: float = 1.0):
+        """Rechaza ejecución heredada: esta clase no puede verificar autorizaciones.
+
+        Las operaciones vigentes deben fluir por SignalEngine → RiskManager →
+        PaperTradingEngine. Se conserva el método para que consumidores antiguos
+        fallen de forma explícita y segura, sin alterar el estado de la cuenta.
         """
-        Invierte una porción del efectivo disponible en BTC.
-
-        Devuelve el objeto `Operacion` creado o `None` si no se ejecutó.
-        """
-        if precio <= 0:
-            raise ValueError(f"Precio inválido para compra: {precio}")
-        if not (0 < porcion <= 1):
-            raise ValueError(f"Porción inválida para compra: {porcion}")
-
-        gasto = self.efectivo * porcion
-        if gasto < 1.0:
-            return None
-
-        comision = gasto * self.tasa_comision
-        gasto_neto = gasto - comision
-        cantidad = gasto_neto / precio
-
-        self.efectivo -= gasto
-        self.cantidad_btc += cantidad
-
-        # Acumular información de la posición abierta (puede haber varias compras)
-        self._coste_bruto_posicion += gasto
-        self._cantidad_posicion += cantidad
-
-        operacion = Operacion(
-            marca_tiempo=marca_tiempo,
-            lado="BUY",
-            precio=precio,
-            cantidad=cantidad,
-            comision=comision,
-            tasa_comision_aplicada=self.tasa_comision,
-            pnl=None,
+        raise RiskAuthorizationRequired(
+            "ejecución directa deshabilitada; requiere autorización de Risk Manager "
+            "mediante PaperTradingEngine"
         )
-        self.operaciones.append(operacion)
-        return operacion
 
     def ejecutar_venta(self, precio: float, marca_tiempo: str, porcion: float = 1.0):
-        """
-        Vende una porción de la posición actual en BTC.
-
-        Devuelve el objeto `Operacion` creado (con `pnl` calculado si se
-        cierra total o parcialmente una posición) o `None` si no se ejecutó.
-        """
-        if precio <= 0:
-            raise ValueError(f"Precio inválido para venta: {precio}")
-        if not (0 < porcion <= 1):
-            raise ValueError(f"Porción inválida para venta: {porcion}")
-
-        cantidad = self.cantidad_btc * porcion
-        if cantidad <= 0:
-            return None
-
-        bruto = cantidad * precio
-        comision = bruto * self.tasa_comision
-        neto = bruto - comision
-
-        # P&L de la porción cerrada
-        if self._cantidad_posicion > 0:
-            fraccion_cerrada = cantidad / self._cantidad_posicion
-        else:
-            fraccion_cerrada = 1.0
-        coste_cerrado = self._coste_bruto_posicion * fraccion_cerrada
-        pnl = neto - coste_cerrado
-
-        # Actualizar posición interna
-        self._coste_bruto_posicion -= coste_cerrado
-        self._cantidad_posicion -= cantidad
-        if self._cantidad_posicion <= 1e-12:
-            self._cantidad_posicion = 0.0
-            self._coste_bruto_posicion = 0.0
-
-        # Actualizar cuenta
-        self.efectivo += neto
-        self.cantidad_btc -= cantidad
-        if self.cantidad_btc <= 1e-12:
-            self.cantidad_btc = 0.0
-
-        operacion = Operacion(
-            marca_tiempo=marca_tiempo,
-            lado="SELL",
-            precio=precio,
-            cantidad=cantidad,
-            comision=comision,
-            tasa_comision_aplicada=self.tasa_comision,
-            pnl=pnl,
+        """Rechaza venta heredada por no poder verificar Risk Manager."""
+        raise RiskAuthorizationRequired(
+            "ejecución directa deshabilitada; requiere autorización de Risk Manager "
+            "mediante PaperTradingEngine"
         )
-        self.operaciones.append(operacion)
-        return operacion
 
     # ------------------------------------------------------------------
     # Valoración y curva de capital

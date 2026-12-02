@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from api.main import create_app
 from comun.base_datos import Database
+from servicios.alpaca_execution_ledger import AlpacaExecutionLedger
 from servicios.market_data import MarketDataEngine, _WRAPPER_CLASS
 from servicios.paper_trading import PaperTradingConfig, PaperTradingEngine
 from servicios.risk_manager import RiskManager
@@ -189,9 +190,36 @@ def test_signal_risk_paper_poller_runs_buy_sell_and_recovers(tmp_path, monkeypat
         async def start_periodic_summaries(self): return {"running": True}
         async def stop_periodic_summaries(self): return {"running": False}
 
+    class NoNetworkAlpacaAdapter:
+        """Hace fallar de forma explícita cualquier petición del fixture a Alpaca."""
+        def __init__(self):
+            self.calls = 0
+
+        def _unexpected_request(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("la prueba local no debe consultar Alpaca")
+
+        get_account = _unexpected_request
+        get_eligible_assets = _unexpected_request
+        get_risk_context = _unexpected_request
+        get_latest_crypto_quotes = _unexpected_request
+
+        def close(self):
+            pass
+
+    alpaca_adapter = NoNetworkAlpacaAdapter()
+    alpaca_ledger = AlpacaExecutionLedger(tmp_path / "alpaca_paper_ledger.sqlite")
+
     app = create_app(
         db, market_engine=market, signal_engine=signal_engine, risk_manager=risk,
         paper_engine=paper, ollama_agent=IsolatedOllama(),
+        # Esta prueba valida el flujo local RM → Paper. No debe heredar el
+        # opt-in Alpaca del .env del desarrollador, que enruta decisiones a su
+        # ledger independiente y deja vacío risk_decisions local.
+        alpaca_risk_authorization_enabled=False,
+        alpaca_execution_enabled=False,
+        alpaca_adapter=alpaca_adapter,
+        alpaca_execution_ledger=alpaca_ledger,
     )
     auth = ("autotrading-fixture", "fixture-secret")
 
@@ -201,16 +229,23 @@ def test_signal_risk_paper_poller_runs_buy_sell_and_recovers(tmp_path, monkeypat
         assert client.get("/health").json()["engine"]["state"] == "stopped"
 
         assert client.post("/engine/start", auth=auth).status_code == 200
-        decisions = _wait_until(lambda: (
-            found if len(found := risk.list_decisions(limit=100)) >= 2 else None
-        ))
+        def ready():
+            found_decisions = risk.list_decisions(limit=100)
+            found_signals = db.list_signals(limit=100)
+            symbols = {row["symbol"] for row in found_signals}
+            if (len(found_decisions) >= 2
+                    and {"BTCUSDT", "ETHUSDT", "HOLDCOINUSDT"}.issubset(symbols)):
+                return found_decisions, found_signals
+            return None
+
+        decisions, signals = _wait_until(ready)
         by_symbol = {row["symbol"]: row for row in decisions}
         assert by_symbol["BTCUSDT"]["original_signal"] == "BUY"
         assert by_symbol["BTCUSDT"]["decision"] == "AUTHORIZED"
         assert by_symbol["ETHUSDT"]["original_signal"] == "SELL"
         assert by_symbol["ETHUSDT"]["decision"] == "AUTHORIZED"
 
-        signals = {row["symbol"]: row for row in db.list_signals(limit=100)}
+        signals = {row["symbol"]: row for row in signals}
         assert signals["BTCUSDT"]["signal"] == "BUY"
         assert signals["ETHUSDT"]["signal"] == "SELL"
         assert signals["HOLDCOINUSDT"]["signal"] == "HOLD"
@@ -283,10 +318,18 @@ def test_signal_risk_paper_poller_runs_buy_sell_and_recovers(tmp_path, monkeypat
         paused = client.post("/paper/pause", auth=auth)
         assert paused.json()["state"] == "paused"
         # Una autorización nueva permanece pendiente durante la pausa.
+        pending_time = datetime.now(timezone.utc)
+        pending_stamp = pending_time.isoformat().replace("+00:00", "Z")
+        db.record_market_update("SOLUSDT", 100.0, timestamp=pending_stamp,
+                                received_at=pending_stamp,
+                                details={"source": FIXTURE_SOURCE,
+                                         "connected": True, "status": "connected",
+                                         "data_quality_status": "FRESH"})
         pending_signal = db.add_signal(
-            "BTCUSDT", "BUY", model="pause-resume-fixture",
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            details={"source": FIXTURE_SOURCE},
+            "SOLUSDT", "BUY", model="pause-resume-fixture",
+            timestamp=pending_stamp,
+            details={"source": FIXTURE_SOURCE,
+                     "indicators": {"historical_volatility_20": 0.01}},
         )
         paused_auth = risk.evaluate_signal(pending_signal)
         assert paused_auth["decision"] == "AUTHORIZED"
@@ -300,6 +343,7 @@ def test_signal_risk_paper_poller_runs_buy_sell_and_recovers(tmp_path, monkeypat
         stopped = client.post("/paper/stop", auth=auth)
         assert stopped.json()["state"] == "stopped"
         assert len(sockets) == 1  # una sola conexión de mercado en el runtime
+        assert alpaca_adapter.calls == 0
 
     # Simula reiniciar FastAPI sobre el mismo archivo SQLite.
     restarted_market = MarketDataEngine(db, rest_json=fixture_rest,
@@ -312,7 +356,9 @@ def test_signal_risk_paper_poller_runs_buy_sell_and_recovers(tmp_path, monkeypat
     restarted_app = create_app(
         db, market_engine=restarted_market, signal_engine=restarted_signal,
         risk_manager=risk, paper_engine=restarted_paper,
-        ollama_agent=IsolatedOllama(),
+        ollama_agent=IsolatedOllama(), alpaca_risk_authorization_enabled=False,
+        alpaca_execution_enabled=False, alpaca_adapter=alpaca_adapter,
+        alpaca_execution_ledger=alpaca_ledger,
     )
     with TestClient(restarted_app) as client:
         assert client.get("/paper/status", auth=auth).json()["state"] == "stopped"
@@ -327,3 +373,4 @@ def test_signal_risk_paper_poller_runs_buy_sell_and_recovers(tmp_path, monkeypat
         assert db.get_position("BTCUSDT") is not None
         assert db.get_position("ETHUSDT") is None
         assert client.post("/paper/stop", auth=auth).status_code == 200
+        assert alpaca_adapter.calls == 0
